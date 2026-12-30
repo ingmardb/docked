@@ -1,0 +1,1708 @@
+//! Async `tokio` background service for Linux system settings and low-overhead top-bar status polling.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use tokio::sync::{Notify, mpsc as tokio_mpsc};
+
+use crate::config::{AppLanguage, ControllerConfig, CountryRegion, LidCloseAction, PowerConfig};
+use crate::error::SystemError;
+use crate::moonlight::service::StreamSuspension;
+use crate::system::ToolResult;
+use crate::system::audio::{self, AudioSnapshot};
+use crate::system::bluetooth::{
+    self, BluetoothCoordinator, BluetoothMode, BluetoothSnapshot, HuntAction,
+};
+use crate::system::controller_hw::{self, ControllerHwInfo};
+use crate::system::display::{self, DisplayOutput, ScreenBlankState};
+use crate::system::locale;
+use crate::system::nettest::{self, NetworkTestReport};
+use crate::system::power::{self, BatteryInfo, InhibitorGuard, PowerAction};
+use crate::system::ssh::{self, SshStatus};
+use crate::system::updater::{self, DEFAULT_UPDATE_REPO, ReleaseInfo};
+use crate::system::wifi::{self, DeviceNetworkInfo, WifiSnapshot};
+
+const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(30);
+const PERF_STATUS_POLL_INTERVAL: Duration = Duration::from_secs(90);
+const CTRL_HW_POLL_INTERVAL: Duration = Duration::from_secs(15);
+const PERF_CTRL_HW_POLL_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Returns the status-poller interval adjusted for Performance Mode.
+#[must_use]
+pub const fn status_poll_interval(performance_mode: bool) -> Duration {
+    if performance_mode {
+        PERF_STATUS_POLL_INTERVAL
+    } else {
+        STATUS_POLL_INTERVAL
+    }
+}
+
+/// Returns the controller hardware battery/LED poll interval adjusted for Performance Mode.
+#[must_use]
+pub const fn controller_hw_poll_interval(performance_mode: bool) -> Duration {
+    if performance_mode {
+        PERF_CTRL_HW_POLL_INTERVAL
+    } else {
+        CTRL_HW_POLL_INTERVAL
+    }
+}
+
+/// Tracks the last emitted snapshot for a background query so unchanged silent refreshes
+/// skip sending redundant UI events and avoid wasted `request_repaint()` calls.
+#[derive(Debug)]
+pub(crate) struct DiffCache<T> {
+    last: Option<T>,
+}
+
+impl<T> Default for DiffCache<T> {
+    fn default() -> Self {
+        Self { last: None }
+    }
+}
+
+impl<T: PartialEq + Clone> DiffCache<T> {
+    /// Returns `true` when `next` differs from the cached value (or when `force` is `true`),
+    /// updating the cache whenever the value changes.
+    pub(crate) fn should_emit(&mut self, next: &T, force: bool) -> bool {
+        if self.last.as_ref() == Some(next) {
+            force
+        } else {
+            self.last = Some(next.clone());
+            true
+        }
+    }
+}
+
+#[derive(Default)]
+struct EmittedSnapshotCache {
+    wifi: DiffCache<ToolResult<WifiSnapshot>>,
+    device_net: DiffCache<DeviceNetworkInfo>,
+    ssh: DiffCache<ToolResult<SshStatus>>,
+    display: DiffCache<(ToolResult<Vec<DisplayOutput>>, Option<u8>)>,
+    audio: DiffCache<ToolResult<AudioSnapshot>>,
+}
+
+/// Live top-bar system status snapshot polled in the background.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemStatusSnapshot {
+    /// Network summary (e.g. `"Wi-Fi: Home"`, `"Ethernet"`, `"Offline"`, or `"Desktop"`).
+    pub network_label: String,
+    /// Bluetooth adapter power state (`None` when `bluetoothctl` is unavailable).
+    pub bluetooth_powered: Option<bool>,
+    /// Battery status (`None` on desktops/SBCs without a battery).
+    pub battery: Option<BatteryInfo>,
+}
+
+/// Asynchronous events emitted by [`SystemService`] to the UI thread.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SystemEvent {
+    /// Top-bar status changed.
+    StatusUpdated(SystemStatusSnapshot),
+    /// Wi-Fi radio state and scan results loaded.
+    WifiLoaded(ToolResult<WifiSnapshot>),
+    /// Wi-Fi power/connect/disconnect/forget completed.
+    WifiActionFinished(Result<String, String>),
+    /// Bluetooth adapter & device snapshot loaded.
+    BluetoothLoaded(ToolResult<BluetoothSnapshot>),
+    /// Timed Bluetooth discovery scan completed.
+    BluetoothScanFinished(Result<(), String>),
+    /// Bluetooth pair/connect/disconnect/remove/power completed.
+    BluetoothActionFinished(Result<String, String>),
+    /// Display outputs and optional laptop brightness loaded.
+    DisplayLoaded {
+        /// Outputs parsed from `wlr-randr`.
+        outputs: ToolResult<Vec<DisplayOutput>>,
+        /// Backlight percentage (`None` if no backlight device is present).
+        brightness: Option<u8>,
+    },
+    /// Display mode or brightness adjustment completed.
+    DisplayActionFinished(Result<String, String>),
+    /// `PipeWire` audio sinks and volume loaded.
+    AudioLoaded(ToolResult<AudioSnapshot>),
+    /// Audio sink/volume/mute adjustment completed.
+    AudioActionFinished(Result<String, String>),
+    /// Power action completed or failed.
+    PowerActionFinished(Result<String, String>),
+    /// Background GitHub release check completed.
+    UpdateCheckFinished {
+        /// Whether the check was triggered manually by the user (shows toast even if up-to-date/offline).
+        manual: bool,
+        /// Latest release metadata or error string.
+        result: Result<ReleaseInfo, String>,
+    },
+    /// Live progress stage emitted while installing an update.
+    UpdateProgress(String),
+    /// Self-update installation finished (or failed).
+    UpdateInstallFinished(Result<(), String>),
+    /// Background Bluetooth controller hunting active state changed.
+    BluetoothHuntingChanged(bool),
+    /// Bluetooth pairing/connecting busy state changed (suppresses idle sleep).
+    BluetoothPairingBusy(bool),
+    /// Background auto-pair or reconnect succeeded for a controller.
+    BluetoothAutoPaired {
+        /// Paired controller MAC address.
+        mac: String,
+        /// Paired controller display name.
+        name: String,
+    },
+    /// Language or country/region update finished.
+    LocaleActionFinished(Result<String, String>),
+    /// Live stage update while the network diagnostics test is running.
+    NetworkTestProgress(String),
+    /// Network diagnostics test finished with a complete report.
+    NetworkTestFinished(NetworkTestReport),
+    /// Connected controller battery percentages, player slots, and LED status updated.
+    ControllersHwUpdated(Vec<ControllerHwInfo>),
+    /// Writing a controller RGB lightbar color failed (e.g. missing udev write permissions).
+    ControllerLedError(String),
+    /// Local device IPv4/IPv6 and MAC addresses loaded.
+    DeviceNetworkInfoLoaded(DeviceNetworkInfo),
+    /// `OpenSSH` server status loaded.
+    SshStatusLoaded(ToolResult<SshStatus>),
+    /// `OpenSSH` server enable/install/disable action completed.
+    SshActionFinished(Result<SshStatus, String>),
+}
+
+enum BtManagerCommand {
+    UpdateContext {
+        connected_gamepads: usize,
+        manual_ui_active: bool,
+        auto_connect_enabled: bool,
+        auto_pair_enabled: bool,
+        known_controllers: Vec<String>,
+    },
+    RefreshSnapshot,
+    SetPower(bool),
+    SetManualScan(bool),
+    ManualPairConnect(String),
+    ManualDisconnect(String),
+    ManualRemove(String),
+    Shutdown,
+}
+
+enum PowerManagerCommand {
+    UpdatePolicy(PowerConfig),
+    SetScreenBlanked(bool),
+    Shutdown,
+}
+
+/// Coordinates background `tokio` tasks for native Linux system settings.
+pub struct SystemService {
+    runtime: tokio::runtime::Handle,
+    egui_ctx: egui::Context,
+    tx: mpsc::Sender<SystemEvent>,
+    rx: mpsc::Receiver<SystemEvent>,
+    shutdown: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+    suspension: Arc<StreamSuspension>,
+    performance_mode: Arc<AtomicBool>,
+    emitted_cache: Arc<Mutex<EmittedSnapshotCache>>,
+    controller_cfg: Arc<RwLock<ControllerConfig>>,
+    ctrl_notify: Arc<Notify>,
+    ctrl_profile_gen: Arc<AtomicU64>,
+    bt_cmd_tx: tokio_mpsc::UnboundedSender<BtManagerCommand>,
+    power_cmd_tx: tokio_mpsc::UnboundedSender<PowerManagerCommand>,
+}
+
+impl SystemService {
+    /// Starts the background status poller, centralized Bluetooth manager, and power inhibitor
+    /// manager, all of which pause/cooperate cleanly while `suspension` is active.
+    #[must_use]
+    pub fn start(
+        runtime: &tokio::runtime::Handle,
+        egui_ctx: egui::Context,
+        suspension: Arc<StreamSuspension>,
+        initial_power: PowerConfig,
+        initial_controller_cfg: ControllerConfig,
+        initial_performance_mode: bool,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let ctrl_notify = Arc::new(Notify::new());
+        let ctrl_profile_gen = Arc::new(AtomicU64::new(0));
+        let performance_mode = Arc::new(AtomicBool::new(initial_performance_mode));
+        let emitted_cache = Arc::new(Mutex::new(EmittedSnapshotCache::default()));
+        let controller_cfg = Arc::new(RwLock::new(initial_controller_cfg));
+        let (bt_cmd_tx, bt_cmd_rx) = tokio_mpsc::unbounded_channel();
+        let (power_cmd_tx, power_cmd_rx) = tokio_mpsc::unbounded_channel();
+
+        runtime.spawn(run_status_poller(
+            Arc::clone(&shutdown),
+            Arc::clone(&notify),
+            Arc::clone(&suspension),
+            Arc::clone(&performance_mode),
+            tx.clone(),
+            egui_ctx.clone(),
+        ));
+
+        runtime.spawn(run_controller_hw_poller(
+            Arc::clone(&controller_cfg),
+            Arc::clone(&ctrl_notify),
+            Arc::clone(&ctrl_profile_gen),
+            Arc::clone(&shutdown),
+            Arc::clone(&suspension),
+            Arc::clone(&performance_mode),
+            tx.clone(),
+            egui_ctx.clone(),
+        ));
+
+        runtime.spawn(run_bluetooth_manager(
+            bt_cmd_rx,
+            Arc::clone(&shutdown),
+            Arc::clone(&notify),
+            Arc::clone(&suspension),
+            tx.clone(),
+            egui_ctx.clone(),
+        ));
+
+        runtime.spawn(run_power_manager(
+            power_cmd_rx,
+            initial_power,
+            Arc::clone(&shutdown),
+            Arc::clone(&suspension),
+        ));
+
+        Self {
+            runtime: runtime.clone(),
+            egui_ctx,
+            tx,
+            rx,
+            shutdown,
+            notify,
+            suspension,
+            performance_mode,
+            emitted_cache,
+            controller_cfg,
+            ctrl_notify,
+            ctrl_profile_gen,
+            bt_cmd_tx,
+            power_cmd_tx,
+        }
+    }
+
+    /// Updates whether Performance Mode is active, adjusting non-critical polling intervals.
+    pub fn set_performance_mode(&self, enabled: bool) {
+        let prev = self.performance_mode.swap(enabled, Ordering::AcqRel);
+        if prev != enabled {
+            self.notify.notify_one();
+            self.ctrl_notify.notify_one();
+        }
+    }
+
+    /// Updates saved controller names/colors and immediately refreshes battery & RGB LEDs.
+    pub fn sync_controller_profiles(&self, config: ControllerConfig) {
+        if let Ok(mut guard) = self.controller_cfg.write() {
+            *guard = config;
+        }
+        self.ctrl_profile_gen.fetch_add(1, Ordering::AcqRel);
+        self.ctrl_notify.notify_one();
+    }
+
+    /// Triggers an immediate controller battery & player-slot LED refresh (e.g. on hotplug).
+    pub fn refresh_controller_hardware(&self) {
+        self.ctrl_notify.notify_one();
+    }
+
+    /// Syncs controller count, UI visibility, and auto-connect/auto-pair preferences to the
+    /// centralized Bluetooth manager.
+    pub fn update_bluetooth_context(
+        &self,
+        connected_gamepads: usize,
+        manual_ui_active: bool,
+        auto_connect_enabled: bool,
+        auto_pair_enabled: bool,
+        known_controllers: Vec<String>,
+    ) {
+        let _ = self.bt_cmd_tx.send(BtManagerCommand::UpdateContext {
+            connected_gamepads,
+            manual_ui_active,
+            auto_connect_enabled,
+            auto_pair_enabled,
+            known_controllers,
+        });
+    }
+
+    /// Updates the runtime `systemd-inhibit` lock and lid-close policy immediately.
+    pub fn update_power_policy(&self, policy: PowerConfig) {
+        let _ = self
+            .power_cmd_tx
+            .send(PowerManagerCommand::UpdatePolicy(policy));
+    }
+
+    /// Blanks or restores the display for idle screen-off.
+    pub fn set_screen_blanked(&self, blanked: bool) {
+        let _ = self
+            .power_cmd_tx
+            .send(PowerManagerCommand::SetScreenBlanked(blanked));
+    }
+
+    /// Applies the selected system language asynchronously via `localectl`.
+    pub fn apply_language(&self, lang: AppLanguage) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let suspension = Arc::clone(&self.suspension);
+        self.runtime.spawn(async move {
+            let res = match locale::apply_language(lang).await {
+                Ok(msg) => Ok(msg),
+                Err(SystemError::Unavailable(_)) => Ok(format!("Language: {}", lang.label())),
+                Err(err) => Err(err.to_string()),
+            };
+            send_event(
+                &tx,
+                &ctx,
+                &suspension,
+                SystemEvent::LocaleActionFinished(res),
+            );
+        });
+    }
+
+    /// Applies the selected country/region timezone & Wi-Fi regulatory domain asynchronously.
+    pub fn apply_country(&self, country: CountryRegion) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let suspension = Arc::clone(&self.suspension);
+        self.runtime.spawn(async move {
+            let res = match locale::apply_country_region(country).await {
+                Ok(msg) => Ok(msg),
+                Err(SystemError::Unavailable(_)) => {
+                    Ok(format!("Country / Region: {}", country.label()))
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            send_event(
+                &tx,
+                &ctx,
+                &suspension,
+                SystemEvent::LocaleActionFinished(res),
+            );
+        });
+    }
+
+    /// Runs the asynchronous network diagnostics test (latency, jitter, packet loss, and speed).
+    pub fn run_network_test(&self, host_target: Option<(String, String)>) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let suspension = Arc::clone(&self.suspension);
+        self.runtime.spawn(async move {
+            let tx_cb = tx.clone();
+            let ctx_cb = ctx.clone();
+            let susp_cb = Arc::clone(&suspension);
+            let report = nettest::run_network_test(host_target, move |stage| {
+                send_event(
+                    &tx_cb,
+                    &ctx_cb,
+                    &susp_cb,
+                    SystemEvent::NetworkTestProgress(stage),
+                );
+            })
+            .await;
+            send_event(
+                &tx,
+                &ctx,
+                &suspension,
+                SystemEvent::NetworkTestFinished(report),
+            );
+        });
+    }
+
+    /// Scans Wi-Fi radio state and networks asynchronously (`rescan = true` forces a fresh AP scan).
+    ///
+    /// When `force_emit` is `false`, unchanged scan results are dropped without waking the UI.
+    pub fn refresh_wifi(&self, rescan: bool, force_emit: bool) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let suspension = Arc::clone(&self.suspension);
+        let cache = Arc::clone(&self.emitted_cache);
+        self.runtime.spawn(async move {
+            let res = ToolResult::from_system_result(wifi::get_snapshot(rescan).await);
+            let should_send = cache
+                .lock()
+                .map_or(true, |mut g| g.wifi.should_emit(&res, force_emit));
+            if should_send {
+                send_event(&tx, &ctx, &suspension, SystemEvent::WifiLoaded(res));
+            }
+        });
+    }
+
+    /// Turns the Wi-Fi radio on or off asynchronously via `nmcli radio wifi on|off`.
+    pub fn set_wifi_power(&self, on: bool) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let notify = Arc::clone(&self.notify);
+        let suspension = Arc::clone(&self.suspension);
+        self.runtime.spawn(async move {
+            let res = wifi::set_wifi_power(on)
+                .await
+                .map(|()| {
+                    if on {
+                        "Wi-Fi enabled".to_owned()
+                    } else {
+                        "Wi-Fi disabled".to_owned()
+                    }
+                })
+                .map_err(|err| err.to_string());
+            send_event(&tx, &ctx, &suspension, SystemEvent::WifiActionFinished(res));
+            notify.notify_one();
+        });
+    }
+
+    /// Collects this device's local hostname, IPv4/IPv6 addresses, and hardware MAC addresses.
+    ///
+    /// When `force_emit` is `false`, unchanged snapshots are dropped without waking the UI.
+    pub fn refresh_device_network_info(&self, force_emit: bool) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let suspension = Arc::clone(&self.suspension);
+        let cache = Arc::clone(&self.emitted_cache);
+        self.runtime.spawn(async move {
+            let info = wifi::collect_device_network_info().await;
+            let should_send = cache
+                .lock()
+                .map_or(true, |mut g| g.device_net.should_emit(&info, force_emit));
+            if should_send {
+                send_event(
+                    &tx,
+                    &ctx,
+                    &suspension,
+                    SystemEvent::DeviceNetworkInfoLoaded(info),
+                );
+            }
+        });
+    }
+
+    /// Queries `OpenSSH` server installation and active service status asynchronously.
+    pub fn refresh_ssh_status(&self) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let suspension = Arc::clone(&self.suspension);
+        let cache = Arc::clone(&self.emitted_cache);
+        self.runtime.spawn(async move {
+            let res = ToolResult::from_system_result(ssh::get_status().await);
+            let should_send = cache
+                .lock()
+                .map_or(true, |mut g| g.ssh.should_emit(&res, false));
+            if should_send {
+                send_event(&tx, &ctx, &suspension, SystemEvent::SshStatusLoaded(res));
+            }
+        });
+    }
+
+    /// Enables (installing `openssh-server` if needed) or disables SSH access asynchronously.
+    pub fn set_ssh_enabled(&self, enable: bool) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let suspension = Arc::clone(&self.suspension);
+        self.runtime.spawn(async move {
+            let res = ssh::set_enabled(enable)
+                .await
+                .map_err(|err| err.to_string());
+            send_event(&tx, &ctx, &suspension, SystemEvent::SshActionFinished(res));
+        });
+    }
+
+    /// Connects to a Wi-Fi network asynchronously.
+    pub fn connect_wifi(&self, ssid: String, password: Option<String>) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let notify = Arc::clone(&self.notify);
+        let suspension = Arc::clone(&self.suspension);
+        self.runtime.spawn(async move {
+            let res = wifi::connect_network(&ssid, password.as_deref())
+                .await
+                .map(|()| format!("Connected to '{ssid}'"))
+                .map_err(|err| err.to_string());
+            send_event(&tx, &ctx, &suspension, SystemEvent::WifiActionFinished(res));
+            notify.notify_one();
+        });
+    }
+
+    /// Disconnects Wi-Fi asynchronously.
+    pub fn disconnect_wifi(&self) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let notify = Arc::clone(&self.notify);
+        let suspension = Arc::clone(&self.suspension);
+        self.runtime.spawn(async move {
+            let res = wifi::disconnect_wifi()
+                .await
+                .map(|()| "Disconnected Wi-Fi".to_owned())
+                .map_err(|err| err.to_string());
+            send_event(&tx, &ctx, &suspension, SystemEvent::WifiActionFinished(res));
+            notify.notify_one();
+        });
+    }
+
+    /// Forgets a saved Wi-Fi profile asynchronously.
+    pub fn forget_wifi(&self, ssid: String) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let notify = Arc::clone(&self.notify);
+        let suspension = Arc::clone(&self.suspension);
+        self.runtime.spawn(async move {
+            let res = wifi::forget_network(&ssid)
+                .await
+                .map(|()| format!("Forgot Wi-Fi '{ssid}'"))
+                .map_err(|err| err.to_string());
+            send_event(&tx, &ctx, &suspension, SystemEvent::WifiActionFinished(res));
+            notify.notify_one();
+        });
+    }
+
+    /// Refreshes Bluetooth power and device list asynchronously via the centralized BT manager.
+    pub fn refresh_bluetooth(&self) {
+        let _ = self.bt_cmd_tx.send(BtManagerCommand::RefreshSnapshot);
+    }
+
+    /// Toggles Bluetooth adapter power asynchronously (stopping any active scan immediately).
+    pub fn set_bluetooth_power(&self, on: bool) {
+        let _ = self.bt_cmd_tx.send(BtManagerCommand::SetPower(on));
+    }
+
+    /// Starts continuous live Bluetooth discovery for the manual UI.
+    pub fn start_bluetooth_scan(&self) {
+        let _ = self.bt_cmd_tx.send(BtManagerCommand::SetManualScan(true));
+    }
+
+    /// Stops any active manual live Bluetooth discovery session immediately.
+    pub fn stop_bluetooth_scan(&self) {
+        let _ = self.bt_cmd_tx.send(BtManagerCommand::SetManualScan(false));
+    }
+
+    /// Pairs, trusts, and connects a Bluetooth device via the centralized BT manager.
+    pub fn pair_connect_bluetooth(&self, mac: String) {
+        let _ = self
+            .bt_cmd_tx
+            .send(BtManagerCommand::ManualPairConnect(mac));
+    }
+
+    /// Disconnects a Bluetooth device via the centralized BT manager (adds session ignore).
+    pub fn disconnect_bluetooth(&self, mac: String) {
+        let _ = self.bt_cmd_tx.send(BtManagerCommand::ManualDisconnect(mac));
+    }
+
+    /// Removes/unpairs a Bluetooth device via the centralized BT manager (adds session ignore).
+    pub fn remove_bluetooth(&self, mac: String) {
+        let _ = self.bt_cmd_tx.send(BtManagerCommand::ManualRemove(mac));
+    }
+
+    /// Queries Wayland display outputs and optional laptop brightness asynchronously.
+    pub fn refresh_display(&self) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let suspension = Arc::clone(&self.suspension);
+        let cache = Arc::clone(&self.emitted_cache);
+        self.runtime.spawn(async move {
+            let outputs = ToolResult::from_system_result(display::list_outputs().await);
+            let brightness = display::read_brightness_percent().await;
+            let key = (outputs, brightness);
+            let should_send = cache
+                .lock()
+                .map_or(true, |mut g| g.display.should_emit(&key, false));
+            if should_send {
+                send_event(
+                    &tx,
+                    &ctx,
+                    &suspension,
+                    SystemEvent::DisplayLoaded {
+                        outputs: key.0,
+                        brightness: key.1,
+                    },
+                );
+            }
+        });
+    }
+
+    /// Applies a display mode via `wlr-randr` asynchronously.
+    pub fn apply_display_mode(&self, output: String, mode_arg: String) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let suspension = Arc::clone(&self.suspension);
+        self.runtime.spawn(async move {
+            let res = display::apply_mode(&output, &mode_arg)
+                .await
+                .map(|()| format!("Applied {mode_arg} on {output}"))
+                .map_err(|err| err.to_string());
+            send_event(
+                &tx,
+                &ctx,
+                &suspension,
+                SystemEvent::DisplayActionFinished(res),
+            );
+        });
+    }
+
+    /// Sets laptop screen brightness asynchronously.
+    pub fn set_brightness(&self, percent: u8) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let suspension = Arc::clone(&self.suspension);
+        self.runtime.spawn(async move {
+            let res = display::set_brightness_percent(percent)
+                .await
+                .map(|()| format!("Brightness: {percent}%"))
+                .map_err(|err| err.to_string());
+            send_event(
+                &tx,
+                &ctx,
+                &suspension,
+                SystemEvent::DisplayActionFinished(res),
+            );
+        });
+    }
+
+    /// Adjusts laptop screen brightness relatively (works from hardware Fn keys / hotkeys).
+    pub fn step_brightness(&self, delta_pct: i8) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let suspension = Arc::clone(&self.suspension);
+        self.runtime.spawn(async move {
+            let res = display::step_brightness_percent(delta_pct)
+                .await
+                .map(|pct| format!("Brightness: {pct}%"))
+                .map_err(|err| err.to_string());
+            send_event(
+                &tx,
+                &ctx,
+                &suspension,
+                SystemEvent::DisplayActionFinished(res),
+            );
+        });
+    }
+
+    /// Queries `PipeWire` audio sinks and volume asynchronously.
+    pub fn refresh_audio(&self) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let suspension = Arc::clone(&self.suspension);
+        let cache = Arc::clone(&self.emitted_cache);
+        self.runtime.spawn(async move {
+            let res = ToolResult::from_system_result(audio::get_snapshot().await);
+            let should_send = cache
+                .lock()
+                .map_or(true, |mut g| g.audio.should_emit(&res, false));
+            if should_send {
+                send_event(&tx, &ctx, &suspension, SystemEvent::AudioLoaded(res));
+            }
+        });
+    }
+
+    /// Switches default `PipeWire` audio output sink asynchronously.
+    pub fn set_default_audio_sink(&self, id: u32) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let suspension = Arc::clone(&self.suspension);
+        self.runtime.spawn(async move {
+            let res = audio::set_default_sink(id)
+                .await
+                .map(|()| format!("Switched audio output to sink #{id}"))
+                .map_err(|err| err.to_string());
+            send_event(
+                &tx,
+                &ctx,
+                &suspension,
+                SystemEvent::AudioActionFinished(res),
+            );
+        });
+    }
+
+    /// Sets `PipeWire` default sink volume asynchronously.
+    pub fn set_audio_volume(&self, percent: u8) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let suspension = Arc::clone(&self.suspension);
+        self.runtime.spawn(async move {
+            let res = audio::set_volume_percent(percent)
+                .await
+                .map(|()| format!("Volume: {percent}%"))
+                .map_err(|err| err.to_string());
+            send_event(
+                &tx,
+                &ctx,
+                &suspension,
+                SystemEvent::AudioActionFinished(res),
+            );
+        });
+    }
+
+    /// Adjusts `PipeWire` default sink volume relatively (works from hardware Fn keys / hotkeys).
+    pub fn step_audio_volume(&self, delta_pct: i8) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let suspension = Arc::clone(&self.suspension);
+        self.runtime.spawn(async move {
+            let res = audio::step_volume_percent(delta_pct)
+                .await
+                .map(|vol| match vol {
+                    Some(v) if v.muted => format!("Volume: {}% (Muted)", v.percent),
+                    Some(v) => format!("Volume: {}%", v.percent),
+                    None => "Adjusted volume".to_owned(),
+                })
+                .map_err(|err| err.to_string());
+            send_event(
+                &tx,
+                &ctx,
+                &suspension,
+                SystemEvent::AudioActionFinished(res),
+            );
+        });
+    }
+
+    /// Toggles `PipeWire` default sink mute asynchronously.
+    pub fn toggle_audio_mute(&self) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let suspension = Arc::clone(&self.suspension);
+        self.runtime.spawn(async move {
+            let res = audio::toggle_mute()
+                .await
+                .map(|vol| match vol {
+                    Some(v) if v.muted => format!("Audio Muted ({}%)", v.percent),
+                    Some(v) => format!("Audio Unmuted ({}%)", v.percent),
+                    None => "Toggled audio mute".to_owned(),
+                })
+                .map_err(|err| err.to_string());
+            send_event(
+                &tx,
+                &ctx,
+                &suspension,
+                SystemEvent::AudioActionFinished(res),
+            );
+        });
+    }
+
+    /// Plays a single short test tone on the active default audio output asynchronously.
+    pub fn play_test_tone(&self) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let suspension = Arc::clone(&self.suspension);
+        self.runtime.spawn(async move {
+            let res = audio::play_test_tone()
+                .await
+                .map(|()| "Played test tone".to_owned())
+                .map_err(|err| err.to_string());
+            send_event(
+                &tx,
+                &ctx,
+                &suspension,
+                SystemEvent::AudioActionFinished(res),
+            );
+        });
+    }
+
+    /// Executes a [`PowerAction`] asynchronously via `systemctl`.
+    pub fn execute_power_action(&self, action: PowerAction) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let suspension = Arc::clone(&self.suspension);
+        self.runtime.spawn(async move {
+            let res = power::execute_power_action(action)
+                .await
+                .map(|()| format!("Executed {}", action.label()))
+                .map_err(|err| err.to_string());
+            send_event(
+                &tx,
+                &ctx,
+                &suspension,
+                SystemEvent::PowerActionFinished(res),
+            );
+        });
+    }
+
+    /// Checks GitHub Releases asynchronously for a newer launcher version.
+    pub fn check_for_updates(&self, manual: bool) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let suspension = Arc::clone(&self.suspension);
+        self.runtime.spawn(async move {
+            let result = updater::check_latest_release(DEFAULT_UPDATE_REPO)
+                .await
+                .map_err(|err| err.to_string());
+            send_event(
+                &tx,
+                &ctx,
+                &suspension,
+                SystemEvent::UpdateCheckFinished { manual, result },
+            );
+        });
+    }
+
+    /// Runs the root-safe self-update helper asynchronously, emitting progress stages.
+    pub fn install_update(&self, tag: String) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let suspension = Arc::clone(&self.suspension);
+        self.runtime.spawn(async move {
+            let tx_cb = tx.clone();
+            let ctx_cb = ctx.clone();
+            let susp_cb = Arc::clone(&suspension);
+            let result = updater::run_self_update(&tag, move |stage| {
+                send_event(
+                    &tx_cb,
+                    &ctx_cb,
+                    &susp_cb,
+                    SystemEvent::UpdateProgress(stage),
+                );
+            })
+            .await
+            .map_err(|err| err.to_string());
+            send_event(
+                &tx,
+                &ctx,
+                &suspension,
+                SystemEvent::UpdateInstallFinished(result),
+            );
+        });
+    }
+
+    /// Returns a zero-allocation iterator over all currently queued [`SystemEvent`]s.
+    #[must_use]
+    pub fn drain_events(&self) -> mpsc::TryIter<'_, SystemEvent> {
+        self.rx.try_iter()
+    }
+
+    /// Stops the background status poller, Bluetooth manager, and power inhibitor cleanly.
+    pub fn stop(&mut self) {
+        let _ = self.bt_cmd_tx.send(BtManagerCommand::Shutdown);
+        let _ = self.power_cmd_tx.send(PowerManagerCommand::Shutdown);
+        self.shutdown.store(true, Ordering::Release);
+        self.notify.notify_one();
+        self.ctrl_notify.notify_one();
+        self.suspension.wake_async_waiters();
+    }
+}
+
+impl Drop for SystemService {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "background controller hardware worker owns shared config, notify, perf mode, and channel handles"
+)]
+async fn run_controller_hw_poller(
+    controller_cfg: Arc<RwLock<ControllerConfig>>,
+    notify: Arc<Notify>,
+    profile_gen: Arc<AtomicU64>,
+    shutdown: Arc<AtomicBool>,
+    suspension: Arc<StreamSuspension>,
+    performance_mode: Arc<AtomicBool>,
+    tx: mpsc::Sender<SystemEvent>,
+    ctx: egui::Context,
+) {
+    let mut last_snapshot: Option<Vec<ControllerHwInfo>> = None;
+    let mut last_applied_leds: HashMap<String, [u8; 3]> = HashMap::new();
+    let mut last_gen = profile_gen.load(Ordering::Acquire);
+    let mut reported_led_error = false;
+
+    while !shutdown.load(Ordering::Acquire) {
+        if suspension.is_active() {
+            suspension.wait_until_resumed(&shutdown).await;
+            continue;
+        }
+
+        let cur_gen = profile_gen.load(Ordering::Acquire);
+        let user_changed_profile = cur_gen != last_gen;
+        if user_changed_profile {
+            last_gen = cur_gen;
+            last_applied_leds.clear();
+            reported_led_error = false;
+        }
+
+        let cfg_snapshot = controller_cfg
+            .read()
+            .map_or_else(|_| ControllerConfig::default(), |g| g.clone());
+
+        let (ctrls, next_leds) = tokio::task::spawn_blocking(move || {
+            let ctrls = controller_hw::scan_system_controllers(&cfg_snapshot);
+            let mut leds = Vec::with_capacity(ctrls.len());
+            for ctrl in &ctrls {
+                if let (Some(target), Some(rgb)) = (&ctrl.led_target, ctrl.current_color_rgb) {
+                    leds.push((ctrl.id.clone(), target.clone(), rgb));
+                }
+            }
+            (ctrls, leds)
+        })
+        .await
+        .unwrap_or_default();
+
+        // Only write sysfs LEDs when a controller newly connects or its target color changes.
+        let active_ids: std::collections::HashSet<&str> =
+            next_leds.iter().map(|(id, _, _)| id.as_str()).collect();
+        last_applied_leds.retain(|id, _| active_ids.contains(id.as_str()));
+
+        for (id, target, rgb) in next_leds {
+            if last_applied_leds.get(&id).copied() != Some(rgb) {
+                let res = tokio::task::spawn_blocking(move || {
+                    controller_hw::write_controller_led(&target, rgb)
+                })
+                .await;
+                match res {
+                    Ok(Ok(())) => {
+                        tracing::info!("Applied controller LED color {rgb:?} to {id}");
+                        last_applied_leds.insert(id, rgb);
+                        reported_led_error = false;
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!("Could not write controller LED for {id}: {err}");
+                        if !reported_led_error || user_changed_profile {
+                            reported_led_error = true;
+                            let msg = if err.kind() == std::io::ErrorKind::PermissionDenied {
+                                "Controller lightbar permission denied — re-run scripts/install.sh to apply LED udev rules".to_owned()
+                            } else {
+                                format!("Could not change controller lightbar: {err}")
+                            };
+                            send_event(
+                                &tx,
+                                &ctx,
+                                &suspension,
+                                SystemEvent::ControllerLedError(msg),
+                            );
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+
+        if last_snapshot.as_ref() != Some(&ctrls) {
+            last_snapshot = Some(ctrls.clone());
+            send_event(
+                &tx,
+                &ctx,
+                &suspension,
+                SystemEvent::ControllersHwUpdated(ctrls),
+            );
+        }
+
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+
+        let poll_interval = controller_hw_poll_interval(performance_mode.load(Ordering::Acquire));
+        tokio::select! {
+            () = tokio::time::sleep(poll_interval) => {}
+            () = notify.notified() => {}
+            () = suspension.wait_for_change() => {}
+        }
+    }
+}
+
+async fn run_status_poller(
+    shutdown: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+    suspension: Arc<StreamSuspension>,
+    performance_mode: Arc<AtomicBool>,
+    tx: mpsc::Sender<SystemEvent>,
+    ctx: egui::Context,
+) {
+    // Discover battery sysfs path once on a blocking thread (returns None on desktops/SBCs).
+    let battery_dir = tokio::task::spawn_blocking(power::discover_system_battery_dir)
+        .await
+        .ok()
+        .flatten();
+
+    let mut last_snapshot: Option<SystemStatusSnapshot> = None;
+    let mut cached_network_label = default_network_label().to_owned();
+    let mut cached_bt_powered: Option<bool> = None;
+    let mut last_net_sysfs_sig: Option<String> = None;
+    let mut nmcli_unavailable = false;
+    let mut bluetoothctl_unavailable = false;
+    let mut force_refresh = true;
+    let mut poll_tick: u64 = 0;
+
+    while !shutdown.load(Ordering::Acquire) {
+        if suspension.is_active() {
+            suspension.wait_until_resumed(&shutdown).await;
+            force_refresh = true;
+            continue;
+        }
+
+        // Only query `nmcli` / sysfs when forced (startup / user Wi-Fi action) or when Linux
+        // `/sys/class/net/*/{operstate,carrier}` actually changed, avoiding subprocess storms.
+        let sysfs_sig = read_linux_net_signature().await;
+        let net_changed = force_refresh || sysfs_sig.is_none() || sysfs_sig != last_net_sysfs_sig;
+        if net_changed {
+            last_net_sysfs_sig = sysfs_sig;
+            if nmcli_unavailable {
+                cached_network_label = wifi::sysfs_network_summary()
+                    .await
+                    .unwrap_or_else(|| default_network_label().to_owned());
+            } else {
+                match wifi::nmcli_network_summary().await {
+                    Ok(label) if label != "Offline" => cached_network_label = label,
+                    Ok(_) => {
+                        cached_network_label = wifi::sysfs_network_summary()
+                            .await
+                            .unwrap_or_else(|| "Offline".to_owned());
+                    }
+                    Err(SystemError::Unavailable(_)) => {
+                        nmcli_unavailable = true;
+                        cached_network_label = wifi::sysfs_network_summary()
+                            .await
+                            .unwrap_or_else(|| default_network_label().to_owned());
+                    }
+                    Err(_) => {
+                        cached_network_label = wifi::sysfs_network_summary()
+                            .await
+                            .unwrap_or_else(|| default_network_label().to_owned());
+                    }
+                }
+            }
+        }
+
+        // Check Bluetooth adapter power only on forced refreshes or every 2nd cycle (60s),
+        // skipping `bluetoothctl` entirely when unavailable or no HCI adapter exists on Linux.
+        if !bluetoothctl_unavailable && (force_refresh || poll_tick.is_multiple_of(2)) {
+            if has_linux_bluetooth_adapter().await {
+                match bluetooth::is_powered().await {
+                    Ok(powered) => cached_bt_powered = Some(powered),
+                    Err(SystemError::Unavailable(_)) => {
+                        bluetoothctl_unavailable = true;
+                        cached_bt_powered = None;
+                    }
+                    Err(_) => cached_bt_powered = None,
+                }
+            } else {
+                cached_bt_powered = None;
+            }
+        }
+
+        let battery = match battery_dir.as_deref() {
+            Some(dir) => power::read_battery_from_dir_async(dir).await,
+            None => None,
+        };
+
+        let snapshot = SystemStatusSnapshot {
+            network_label: cached_network_label.clone(),
+            bluetooth_powered: cached_bt_powered,
+            battery,
+        };
+
+        // Only wake the UI when a top-bar value actually changes.
+        if last_snapshot.as_ref() != Some(&snapshot) {
+            last_snapshot = Some(snapshot.clone());
+            send_event(&tx, &ctx, &suspension, SystemEvent::StatusUpdated(snapshot));
+        }
+
+        force_refresh = false;
+        poll_tick = poll_tick.wrapping_add(1);
+
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        if suspension.is_active() {
+            continue;
+        }
+
+        let poll_interval = status_poll_interval(performance_mode.load(Ordering::Acquire));
+        tokio::select! {
+            () = tokio::time::sleep(poll_interval) => {}
+            () = notify.notified() => {
+                force_refresh = true;
+            }
+            () = suspension.wait_for_change() => {}
+        }
+    }
+}
+
+const fn default_network_label() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        "Offline"
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        "Desktop"
+    }
+}
+
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        clippy::unused_async,
+        reason = "reads /sys/class/net asynchronously via tokio::fs on Linux"
+    )
+)]
+async fn read_linux_net_signature() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut entries = tokio::fs::read_dir("/sys/class/net").await.ok()?;
+        let mut pairs = Vec::new();
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "lo" {
+                continue;
+            }
+            let state = tokio::fs::read_to_string(entry.path().join("operstate"))
+                .await
+                .unwrap_or_default();
+            let carrier = tokio::fs::read_to_string(entry.path().join("carrier"))
+                .await
+                .unwrap_or_default();
+            pairs.push((name, format!("{}:{}", state.trim(), carrier.trim())));
+        }
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut sig = String::new();
+        for (name, state) in pairs {
+            sig.push_str(&name);
+            sig.push('=');
+            sig.push_str(&state);
+            sig.push(';');
+        }
+        Some(sig)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        clippy::unused_async,
+        reason = "reads /sys/class/bluetooth asynchronously via tokio::fs on Linux"
+    )
+)]
+async fn has_linux_bluetooth_adapter() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(mut entries) = tokio::fs::read_dir("/sys/class/bluetooth").await else {
+            return false;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("hci"))
+            {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+fn send_event(
+    tx: &mpsc::Sender<SystemEvent>,
+    ctx: &egui::Context,
+    suspension: &StreamSuspension,
+    event: SystemEvent,
+) {
+    if tx.send(event).is_ok() && !suspension.is_active() {
+        ctx.request_repaint();
+    }
+}
+
+/// Manages a single `bluetoothctl` discovery child process so manual UI scans and background
+/// auto-pair discovery never collide.
+#[derive(Default)]
+struct ScanChild {
+    #[cfg(target_os = "linux")]
+    child: Option<tokio::process::Child>,
+    #[cfg(target_os = "linux")]
+    stdin: Option<tokio::process::ChildStdin>,
+    active: bool,
+}
+
+impl ScanChild {
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            clippy::needless_bool,
+            reason = "spawns bluetoothctl scan process asynchronously on Linux"
+        )
+    )]
+    async fn ensure_running(&mut self) -> bool {
+        if self.active {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::process::Stdio;
+            use tokio::io::AsyncWriteExt;
+            use tokio::process::Command;
+
+            let Ok(mut child) = Command::new("bluetoothctl")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+            else {
+                return false;
+            };
+            let mut stdin = child.stdin.take();
+            if let Some(ref mut w) = stdin {
+                let _ = w.write_all(b"scan on\n").await;
+                let _ = w.flush().await;
+            }
+            self.child = Some(child);
+            self.stdin = stdin;
+            self.active = true;
+            true
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            clippy::unused_async,
+            reason = "stops bluetoothctl scan child asynchronously on Linux"
+        )
+    )]
+    async fn stop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        #[cfg(target_os = "linux")]
+        {
+            use tokio::io::AsyncWriteExt;
+            if let Some(mut stdin) = self.stdin.take() {
+                let _ = stdin.write_all(b"scan off\nquit\n").await;
+                let _ = stdin.flush().await;
+            }
+            if let Some(mut child) = self.child.take() {
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            }
+            let _ = bluetooth::stop_scan().await;
+        }
+    }
+}
+
+async fn run_bluetooth_manager(
+    mut cmd_rx: tokio_mpsc::UnboundedReceiver<BtManagerCommand>,
+    shutdown: Arc<AtomicBool>,
+    status_notify: Arc<Notify>,
+    suspension: Arc<StreamSuspension>,
+    tx: mpsc::Sender<SystemEvent>,
+    ctx: egui::Context,
+) {
+    let mut coord = BluetoothCoordinator::default();
+    let mut known_controllers: Vec<String> = Vec::new();
+    let mut scan_child = ScanChild::default();
+    let mut last_hunting = false;
+    let mut last_bt_result: DiffCache<ToolResult<BluetoothSnapshot>> = DiffCache::default();
+
+    // Initial adapter power check (best-effort; fails silently on non-Linux or no HCI adapter).
+    if has_linux_bluetooth_adapter().await
+        && let Ok(powered) = bluetooth::is_powered().await
+    {
+        let mut c = coord.context();
+        c.adapter_powered = powered;
+        coord.update_context(c);
+    }
+
+    while !shutdown.load(Ordering::Acquire) {
+        let mut c = coord.context();
+        c.stream_active = suspension.is_active();
+        coord.update_context(c);
+
+        let mode = coord.mode();
+        let hunting = matches!(mode, BluetoothMode::BackgroundHunt { .. });
+        if hunting != last_hunting {
+            last_hunting = hunting;
+            send_event(
+                &tx,
+                &ctx,
+                &suspension,
+                SystemEvent::BluetoothHuntingChanged(hunting),
+            );
+        }
+
+        let need_scan = matches!(
+            mode,
+            BluetoothMode::ManualUi { scanning: true }
+                | BluetoothMode::BackgroundHunt {
+                    auto_pair: true,
+                    ..
+                }
+        );
+        if need_scan {
+            let _ = scan_child.ensure_running().await;
+        } else {
+            scan_child.stop().await;
+        }
+
+        let poll_delay = match mode {
+            BluetoothMode::ManualUi { scanning: true } => bluetooth::LIVE_BT_SCAN_POLL_INTERVAL,
+            BluetoothMode::BackgroundHunt { .. } => bluetooth::HUNT_BT_POLL_INTERVAL,
+            BluetoothMode::Idle | BluetoothMode::ManualUi { scanning: false } => {
+                Duration::from_secs(3600)
+            }
+        };
+
+        tokio::select! {
+            maybe_cmd = cmd_rx.recv() => {
+                let Some(cmd) = maybe_cmd else { break; };
+                if matches!(cmd, BtManagerCommand::Shutdown) {
+                    break;
+                }
+                handle_bt_manager_cmd(
+                    cmd,
+                    &mut coord,
+                    &mut known_controllers,
+                    &mut scan_child,
+                    &mut last_bt_result,
+                    &status_notify,
+                    &suspension,
+                    &tx,
+                    &ctx,
+                ).await;
+            }
+            () = suspension.wait_for_change() => {}
+            () = tokio::time::sleep(poll_delay) => {
+                match coord.mode() {
+                    BluetoothMode::ManualUi { scanning: true } => {
+                        if let Ok(snap) = bluetooth::get_snapshot().await {
+                            let res = ToolResult::Available(snap);
+                            if last_bt_result.should_emit(&res, false) {
+                                send_event(
+                                    &tx,
+                                    &ctx,
+                                    &suspension,
+                                    SystemEvent::BluetoothLoaded(res),
+                                );
+                            }
+                        }
+                    }
+                    BluetoothMode::BackgroundHunt { .. } => {
+                        run_bt_hunt_step(
+                            &mut coord,
+                            &known_controllers,
+                            &mut scan_child,
+                            &suspension,
+                            &tx,
+                            &ctx,
+                        ).await;
+                    }
+                    BluetoothMode::Idle | BluetoothMode::ManualUi { scanning: false } => {}
+                }
+            }
+        }
+    }
+
+    scan_child.stop().await;
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "actor command handler dispatches all BtManagerCommand variants sequentially"
+)]
+async fn handle_bt_manager_cmd(
+    cmd: BtManagerCommand,
+    coord: &mut BluetoothCoordinator,
+    known_controllers: &mut Vec<String>,
+    scan_child: &mut ScanChild,
+    last_bt_result: &mut DiffCache<ToolResult<BluetoothSnapshot>>,
+    status_notify: &Arc<Notify>,
+    suspension: &Arc<StreamSuspension>,
+    tx: &mpsc::Sender<SystemEvent>,
+    ctx: &egui::Context,
+) {
+    match cmd {
+        BtManagerCommand::UpdateContext {
+            connected_gamepads,
+            manual_ui_active,
+            auto_connect_enabled,
+            auto_pair_enabled,
+            known_controllers: next_known,
+        } => {
+            *known_controllers = next_known;
+            let mut c = coord.context();
+            c.connected_gamepads = connected_gamepads;
+            if c.manual_ui_active && !manual_ui_active {
+                c.manual_scan_requested = false;
+            }
+            c.manual_ui_active = manual_ui_active;
+            c.auto_connect_enabled = auto_connect_enabled;
+            c.auto_pair_enabled = auto_pair_enabled;
+            coord.update_context(c);
+        }
+        BtManagerCommand::RefreshSnapshot => {
+            let res = ToolResult::from_system_result(bluetooth::get_snapshot().await);
+            if let ToolResult::Available(ref snap) = res {
+                let mut c = coord.context();
+                c.adapter_powered = snap.powered;
+                coord.update_context(c);
+            }
+            if last_bt_result.should_emit(&res, false) {
+                send_event(tx, ctx, suspension, SystemEvent::BluetoothLoaded(res));
+            }
+        }
+        BtManagerCommand::SetPower(on) => {
+            if !on {
+                scan_child.stop().await;
+            }
+            let res = bluetooth::set_power(on)
+                .await
+                .map(|()| {
+                    if on {
+                        "Bluetooth turned on".to_owned()
+                    } else {
+                        "Bluetooth turned off".to_owned()
+                    }
+                })
+                .map_err(|err| err.to_string());
+            let mut c = coord.context();
+            c.adapter_powered = on && res.is_ok();
+            if !on {
+                c.manual_scan_requested = false;
+            }
+            coord.update_context(c);
+            send_event(
+                tx,
+                ctx,
+                suspension,
+                SystemEvent::BluetoothActionFinished(res),
+            );
+            status_notify.notify_one();
+        }
+        BtManagerCommand::SetManualScan(enable) => {
+            let mut c = coord.context();
+            c.manual_scan_requested = enable;
+            coord.update_context(c);
+            if !enable {
+                scan_child.stop().await;
+                send_event(
+                    tx,
+                    ctx,
+                    suspension,
+                    SystemEvent::BluetoothScanFinished(Ok(())),
+                );
+            }
+        }
+        BtManagerCommand::ManualPairConnect(mac) => {
+            let mut c = coord.context();
+            c.manual_scan_requested = false;
+            coord.update_context(c);
+            scan_child.stop().await;
+            coord.clear_manual_ignored(&mac);
+            send_event(tx, ctx, suspension, SystemEvent::BluetoothPairingBusy(true));
+            let res = bluetooth::pair_trust_connect(&mac)
+                .await
+                .map(|()| format!("Connected to {mac}"))
+                .map_err(|err| err.to_string());
+            send_event(
+                tx,
+                ctx,
+                suspension,
+                SystemEvent::BluetoothPairingBusy(false),
+            );
+            send_event(
+                tx,
+                ctx,
+                suspension,
+                SystemEvent::BluetoothActionFinished(res),
+            );
+        }
+        BtManagerCommand::ManualDisconnect(mac) => {
+            coord.mark_manual_ignored(&mac);
+            let res = bluetooth::disconnect_device(&mac)
+                .await
+                .map(|()| format!("Disconnected {mac}"))
+                .map_err(|err| err.to_string());
+            send_event(
+                tx,
+                ctx,
+                suspension,
+                SystemEvent::BluetoothActionFinished(res),
+            );
+        }
+        BtManagerCommand::ManualRemove(mac) => {
+            coord.mark_manual_ignored(&mac);
+            let res = bluetooth::remove_device(&mac)
+                .await
+                .map(|()| format!("Removed {mac}"))
+                .map_err(|err| err.to_string());
+            send_event(
+                tx,
+                ctx,
+                suspension,
+                SystemEvent::BluetoothActionFinished(res),
+            );
+        }
+        BtManagerCommand::Shutdown => {}
+    }
+}
+
+async fn run_bt_hunt_step(
+    coord: &mut BluetoothCoordinator,
+    known_controllers: &[String],
+    scan_child: &mut ScanChild,
+    suspension: &Arc<StreamSuspension>,
+    tx: &mpsc::Sender<SystemEvent>,
+    ctx: &egui::Context,
+) {
+    let Ok(snap) = bluetooth::get_snapshot().await else {
+        return;
+    };
+    if !snap.powered {
+        let mut c = coord.context();
+        c.adapter_powered = false;
+        coord.update_context(c);
+        scan_child.stop().await;
+        return;
+    }
+
+    let now = Instant::now();
+    let action = coord.next_hunt_action(now, &snap.devices, known_controllers);
+    match action {
+        HuntAction::None => {}
+        HuntAction::ConnectKnown { mac, name } => {
+            let is_advertising = snap
+                .devices
+                .iter()
+                .find(|d| d.mac.eq_ignore_ascii_case(&mac))
+                .is_some_and(|d| d.rssi.is_some());
+            scan_child.stop().await;
+            let ok = bluetooth::connect_known_device(&mac).await.is_ok();
+            coord.record_connect_result(&mac, ok, is_advertising, Instant::now());
+            if ok {
+                send_event(
+                    tx,
+                    ctx,
+                    suspension,
+                    SystemEvent::BluetoothAutoPaired { mac, name },
+                );
+            }
+        }
+        HuntAction::RemoveAndRepairKnown { mac, name } => {
+            scan_child.stop().await;
+            send_event(tx, ctx, suspension, SystemEvent::BluetoothPairingBusy(true));
+            let ok = bluetooth::remove_and_pair_connect(&mac).await.is_ok();
+            send_event(
+                tx,
+                ctx,
+                suspension,
+                SystemEvent::BluetoothPairingBusy(false),
+            );
+            coord.record_pair_result(&mac, ok, Instant::now());
+            if ok {
+                send_event(
+                    tx,
+                    ctx,
+                    suspension,
+                    SystemEvent::BluetoothAutoPaired { mac, name },
+                );
+            }
+        }
+        HuntAction::AutoPairNew { mac, name } => {
+            scan_child.stop().await;
+            send_event(tx, ctx, suspension, SystemEvent::BluetoothPairingBusy(true));
+            let ok = bluetooth::pair_trust_connect(&mac).await.is_ok();
+            send_event(
+                tx,
+                ctx,
+                suspension,
+                SystemEvent::BluetoothPairingBusy(false),
+            );
+            coord.record_pair_result(&mac, ok, Instant::now());
+            if ok {
+                send_event(
+                    tx,
+                    ctx,
+                    suspension,
+                    SystemEvent::BluetoothAutoPaired { mac, name },
+                );
+            }
+        }
+    }
+}
+
+async fn run_power_manager(
+    mut cmd_rx: tokio_mpsc::UnboundedReceiver<PowerManagerCommand>,
+    initial_policy: PowerConfig,
+    shutdown: Arc<AtomicBool>,
+    suspension: Arc<StreamSuspension>,
+) {
+    let mut policy = initial_policy;
+    let mut inhibitor = InhibitorGuard::default();
+    let mut blank_state = ScreenBlankState::default();
+    let mut last_lid_closed = power::read_lid_closed().await.unwrap_or(false);
+
+    inhibitor.sync(policy.lid_close).await;
+
+    while !shutdown.load(Ordering::Acquire) {
+        let lid_poll = if policy.lid_close == LidCloseAction::Suspend {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_secs(3600)
+        };
+
+        tokio::select! {
+            maybe_cmd = cmd_rx.recv() => {
+                let Some(cmd) = maybe_cmd else { break; };
+                match cmd {
+                    PowerManagerCommand::UpdatePolicy(next) => {
+                        policy = next;
+                        inhibitor.sync(policy.lid_close).await;
+                    }
+                    PowerManagerCommand::SetScreenBlanked(true) => {
+                        display::blank_screen(&mut blank_state).await;
+                    }
+                    PowerManagerCommand::SetScreenBlanked(false) => {
+                        display::restore_screen(&mut blank_state).await;
+                    }
+                    PowerManagerCommand::Shutdown => break,
+                }
+            }
+            () = tokio::time::sleep(lid_poll) => {
+                if policy.lid_close == LidCloseAction::Suspend
+                    && !suspension.is_active()
+                    && let Some(closed) = power::read_lid_closed().await
+                {
+                    if closed && !last_lid_closed {
+                        let _ = power::execute_power_action(PowerAction::Suspend).await;
+                    }
+                    last_lid_closed = closed;
+                }
+            }
+        }
+    }
+
+    display::restore_screen(&mut blank_state).await;
+    inhibitor.release().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_cache_skips_unchanged_values_unless_forced() {
+        let mut cache: DiffCache<Vec<String>> = DiffCache::default();
+        let first = vec!["SSID-A".to_owned()];
+        assert!(cache.should_emit(&first, false));
+        assert!(!cache.should_emit(&first, false));
+        assert!(cache.should_emit(&first, true));
+
+        let changed = vec!["SSID-A".to_owned(), "SSID-B".to_owned()];
+        assert!(cache.should_emit(&changed, false));
+        assert!(!cache.should_emit(&changed, false));
+    }
+
+    #[test]
+    fn performance_mode_lengthens_background_telemetry_intervals() {
+        assert!(status_poll_interval(true) > status_poll_interval(false));
+        assert!(controller_hw_poll_interval(true) > controller_hw_poll_interval(false));
+    }
+}

@@ -1,0 +1,12 @@
+/target
+/dist
+.agents/
+*.tar.gz
+*.log
+.env
+.env.*
+config.toml
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

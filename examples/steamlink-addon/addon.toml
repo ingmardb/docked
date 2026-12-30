@@ -1,0 +1,12 @@
+schema_version = 1
+id = "steam-link"
+name = "Steam Link"
+version = "1.0.0"
+description = "Stream your Steam library via Valve's Steam Link client"
+author = "Docked Community"
+# Optional: add a PNG/JPG icon inside the repo and uncomment below
+# icon = "icon.png"
+install_cmd = "sh ./install.sh"
+launch_cmd = "sh ./launch.sh"
+uninstall_cmd = "sh ./uninstall.sh"
+platforms = ["linux-x86_64", "linux-aarch64"]
