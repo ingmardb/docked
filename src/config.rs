@@ -1893,6 +1893,93 @@ impl ControllerProfile {
     }
 }
 
+/// Controls how `PlayStation` (`DualSense` / `DualShock` 4) RGB lightbars behave in Docked
+/// and during Moonlight streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControllerLightbarMode {
+    /// Keep Docked's configured lightbar color steady during Moonlight streams by disabling
+    /// SDL2's direct `PlayStation` `hidraw` driver (`SDL_JOYSTICK_HIDAPI_PS4=0`,
+    /// `SDL_JOYSTICK_HIDAPI_PS5=0`). Eliminates kernel `hid-playstation` vs. SDL2 `hidraw`
+    /// lightbar flickering and Bluetooth `SetControllerLED` frametime spikes while retaining
+    /// standard buttons, sticks, triggers, and kernel `evdev` rumble.
+    #[default]
+    KeepDockedColor,
+    /// Apply Docked's lightbar color in the launcher menu, yield control cleanly to Moonlight's
+    /// SDL2 HIDAPI backend while streaming (keeping game-driven lightbar, gyro, and touchpad),
+    /// and restore Docked's lightbar color after exiting the stream.
+    GameControlled,
+    /// Never write to `/sys/class/leds` from Docked; leave `PlayStation` lightbars completely
+    /// under OS / Moonlight / game control.
+    Off,
+}
+
+impl ControllerLightbarMode {
+    /// Cycles forward through lightbar control modes.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::KeepDockedColor => Self::GameControlled,
+            Self::GameControlled => Self::Off,
+            Self::Off => Self::KeepDockedColor,
+        }
+    }
+
+    /// Cycles backward through lightbar control modes.
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::KeepDockedColor => Self::Off,
+            Self::GameControlled => Self::KeepDockedColor,
+            Self::Off => Self::GameControlled,
+        }
+    }
+
+    /// Concise value label shown in `Settings -> Controllers & Bluetooth`.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::KeepDockedColor => "Docked Color (Anti-Flicker)",
+            Self::GameControlled => "Game in Stream (HIDAPI)",
+            Self::Off => "Off (Game Only)",
+        }
+    }
+
+    /// Helper description explaining the trade-off of the selected lightbar mode.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::KeepDockedColor => {
+                "Keeps Docked's color & stops flicker/stutter in Moonlight (evdev; disables game LED & gyro)"
+            }
+            Self::GameControlled => {
+                "Docked sets color in menu, yields to Moonlight HIDAPI in games (keeps game LED & gyro)"
+            }
+            Self::Off => {
+                "Docked never touches controller LEDs — Moonlight & games control lightbars directly"
+            }
+        }
+    }
+
+    /// Returns whether Docked should write RGB colors to Linux `/sys/class/leds` in the menu.
+    #[must_use]
+    pub const fn manages_sysfs_leds(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    /// Returns environment variable overrides applied to the `moonlight stream` child process.
+    #[must_use]
+    pub const fn moonlight_env_overrides(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::KeepDockedColor => &[
+                ("SDL_JOYSTICK_HIDAPI_PS4", "0"),
+                ("SDL_JOYSTICK_HIDAPI_PS5", "0"),
+            ],
+            Self::GameControlled | Self::Off => &[],
+        }
+    }
+}
+
 /// Controller glyph preference, cursor/trackpad behavior, per-controller profiles, and
 /// multi-binding hotkeys (`[controller]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1911,6 +1998,9 @@ pub struct ControllerConfig {
     pub hdmi_cec_enabled: bool,
     /// Action performed when pressing the `DualSense` / `DualShock` touchpad click.
     pub trackpad_click_action: TrackpadClickAction,
+    /// Controls `PlayStation` lightbar ownership in Docked and during Moonlight streams.
+    #[serde(default)]
+    pub lightbar_mode: ControllerLightbarMode,
     /// Primary controller button mappings for logical launcher actions.
     pub bindings: ControllerBindings,
     /// Multi-binding hotkeys (supports multiple gamepad, combo, and keyboard bindings per action).
@@ -1929,6 +2019,7 @@ impl Default for ControllerConfig {
             auto_hide_cursor: true,
             hdmi_cec_enabled: true,
             trackpad_click_action: TrackpadClickAction::default(),
+            lightbar_mode: ControllerLightbarMode::default(),
             bindings: ControllerBindings::default(),
             hotkeys: HotkeysConfig::default(),
             profiles: BTreeMap::new(),
@@ -3870,5 +3961,37 @@ address = "192.0.2.30"
         assert_eq!(AppConfig::load_from_path(&target).unwrap(), legacy_cfg);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn controller_lightbar_mode_defaults_round_trips_and_sets_sdl_env_overrides() {
+        assert_eq!(
+            ControllerLightbarMode::default(),
+            ControllerLightbarMode::KeepDockedColor
+        );
+        assert_eq!(
+            ControllerLightbarMode::KeepDockedColor.moonlight_env_overrides(),
+            &[
+                ("SDL_JOYSTICK_HIDAPI_PS4", "0"),
+                ("SDL_JOYSTICK_HIDAPI_PS5", "0"),
+            ]
+        );
+        assert_eq!(
+            ControllerLightbarMode::GameControlled.moonlight_env_overrides(),
+            &[]
+        );
+        assert_eq!(ControllerLightbarMode::Off.moonlight_env_overrides(), &[]);
+        assert!(ControllerLightbarMode::KeepDockedColor.manages_sysfs_leds());
+        assert!(ControllerLightbarMode::GameControlled.manages_sysfs_leds());
+        assert!(!ControllerLightbarMode::Off.manages_sysfs_leds());
+
+        let mut cfg = AppConfig::default();
+        cfg.controller.lightbar_mode = ControllerLightbarMode::GameControlled;
+        let toml_str = toml::to_string(&cfg).unwrap();
+        let loaded = AppConfig::load_from_str(&toml_str).unwrap();
+        assert_eq!(
+            loaded.controller.lightbar_mode,
+            ControllerLightbarMode::GameControlled
+        );
     }
 }

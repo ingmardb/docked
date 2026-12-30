@@ -282,37 +282,32 @@ pub(crate) fn show(
         .iter()
         .filter(|tile| tile.kind != TileKind::Setup)
         .count();
-    let (heading_title, back_label, count_text): (String, Option<&'static str>, String) =
-        match &state.library_view {
-            LibraryView::Home => (
-                "Apps".to_owned(),
-                None,
-                ui_cache
-                    .tile_count_label(real_tile_count, "app", "apps", "No apps yet")
-                    .to_owned(),
-            ),
-            LibraryView::MoonlightHosts => (
-                "Moonlight".to_owned(),
-                Some("Apps"),
-                ui_cache
-                    .tile_count_label(state.config.hosts.len(), "PC", "PCs", "No PCs configured")
-                    .to_owned(),
-            ),
-            LibraryView::MoonlightHostApps { host_id } => {
-                let host_name = state
-                    .config
-                    .hosts
-                    .iter()
-                    .find(|h| h.id == *host_id)
-                    .map_or("Streaming PC", |h| h.name.as_str())
-                    .to_owned();
-                let app_count = state.host_apps.get(host_id).map_or(0, Vec::len);
-                let count_label = ui_cache
-                    .tile_count_label(app_count, "app", "apps", "Select an action")
-                    .to_owned();
-                (host_name, Some("Moonlight"), count_label)
-            }
-        };
+    let (heading_title, back_label, count_text): (&str, Option<&'static str>, &str) = match &state
+        .library_view
+    {
+        LibraryView::Home => (
+            "Apps",
+            None,
+            ui_cache.tile_count_label(real_tile_count, "app", "apps", "No apps yet"),
+        ),
+        LibraryView::MoonlightHosts => (
+            "Moonlight",
+            Some("Apps"),
+            ui_cache.tile_count_label(state.config.hosts.len(), "PC", "PCs", "No PCs configured"),
+        ),
+        LibraryView::MoonlightHostApps { host_id } => {
+            let host_name = state
+                .config
+                .hosts
+                .iter()
+                .find(|h| h.id == *host_id)
+                .map_or("Streaming PC", |h| h.name.as_str());
+            let app_count = state.host_apps.get(host_id).map_or(0, Vec::len);
+            let count_label =
+                ui_cache.tile_count_label(app_count, "app", "apps", "Select an action");
+            (host_name, Some("Moonlight"), count_label)
+        }
+    };
 
     let scroll_id_salt = match &state.library_view {
         LibraryView::Home => "library_scroll_home",
@@ -338,14 +333,14 @@ pub(crate) fn show(
                     ui.add_space(8.0);
                 }
                 ui.label(
-                    RichText::new(&heading_title)
+                    RichText::new(heading_title)
                         .strong()
                         .size(theme::FONT_DISPLAY)
                         .color(theme::TEXT_PRIMARY),
                 );
                 ui.add_space(12.0);
                 ui.label(
-                    RichText::new(&count_text)
+                    RichText::new(count_text)
                         .size(theme::FONT_BODY)
                         .color(theme::TEXT_SECONDARY),
                 );
@@ -785,14 +780,9 @@ fn paint_tile_card(
     if !performance_mode {
         let wash_rect =
             egui::Rect::from_min_size(card_rect.min, egui::vec2(card_rect.width(), 38.0));
-        painter.rect_filled(
-            wash_rect,
-            CornerRadius {
-                nw: theme::RADIUS_TILE,
-                ne: theme::RADIUS_TILE,
-                sw: 0,
-                se: 0,
-            },
+        painter.with_clip_rect(wash_rect).rect_filled(
+            card_rect,
+            rounding,
             Color32::from_rgba_unmultiplied(
                 accent_color.r(),
                 accent_color.g(),
@@ -802,17 +792,12 @@ fn paint_tile_card(
         );
     }
 
+    // Clip the 5px top accent stripe against `card_rect` painted with full `rounding` so the
+    // top-left and top-right corners follow the exact 12px card arc with zero corner overhang.
     let stripe_rect = egui::Rect::from_min_size(card_rect.min, egui::vec2(card_rect.width(), 5.0));
-    painter.rect_filled(
-        stripe_rect,
-        CornerRadius {
-            nw: theme::RADIUS_TILE,
-            ne: theme::RADIUS_TILE,
-            sw: 0,
-            se: 0,
-        },
-        accent_color,
-    );
+    painter
+        .with_clip_rect(stripe_rect)
+        .rect_filled(card_rect, rounding, accent_color);
 
     if focused || focus_t > 0.01 {
         let ring_color = if focused && !performance_mode {
@@ -869,6 +854,7 @@ fn draw_tile_action_prompt(
             },
             Some("PC Settings"),
         ),
+        TileAction::QuitMoonlightApp { .. } => ("End Task", None),
         TileAction::WakeHost { .. } => ("Wake", Some("PC Settings")),
         TileAction::RefreshHost { .. } => ("Refresh", Some("PC Settings")),
         TileAction::PairHost { .. } => ("Pair PC", Some("PC Settings")),
@@ -913,6 +899,7 @@ fn library_tile_footer_hint(tile: Option<&LibraryTile>) -> (&'static str, Option
                 },
                 Some("PC Settings"),
             ),
+            TileAction::QuitMoonlightApp { .. } => ("End Task", None),
             TileAction::WakeHost { .. } => ("Wake", Some("PC Settings")),
             TileAction::RefreshHost { .. } => ("Refresh", Some("PC Settings")),
             TileAction::PairHost { .. } => ("Pair PC", Some("PC Settings")),

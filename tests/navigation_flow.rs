@@ -513,8 +513,13 @@ fn power_reboot_and_exit_to_terminal_work_from_top_bar_and_settings() {
     );
     let _ = state.drain_commands();
 
-    // Index 1: Restart -> opens modal confirm.
-    state.handle_action(NavAction::Down);
+    // Index 0: Exit to Terminal (top of Power actions) -> emits AppCommand::ExitToTerminal.
+    state.handle_action(NavAction::Confirm);
+    assert_eq!(state.drain_commands(), vec![AppCommand::ExitToTerminal]);
+
+    // Index 2: Restart (0=ExitToTerminal, 1=Suspend, 2=Reboot) -> opens modal confirm.
+    state.handle_action(NavAction::Down); // Suspend
+    state.handle_action(NavAction::Down); // Reboot
     state.handle_action(NavAction::Confirm);
     assert_eq!(
         state.pending_confirm,
@@ -529,12 +534,6 @@ fn power_reboot_and_exit_to_terminal_work_from_top_bar_and_settings() {
         state.drain_commands(),
         vec![AppCommand::ExecutePowerAction(PowerAction::Reboot)]
     );
-
-    // Index 3: Exit to Terminal -> emits AppCommand::ExitToTerminal.
-    state.handle_action(NavAction::Down); // PowerOff
-    state.handle_action(NavAction::Down); // ExitToTerminal
-    state.handle_action(NavAction::Confirm);
-    assert_eq!(state.drain_commands(), vec![AppCommand::ExitToTerminal]);
 }
 
 #[test]
@@ -2726,4 +2725,115 @@ fn audio_troubleshooting_diagnostics_and_recovery_actions() {
             pane: SettingsPane::Content { index: 5 },
         }
     );
+}
+
+#[test]
+fn lightbar_mode_steps_in_controllers_settings_and_syncs_profiles() {
+    use docked::config::ControllerLightbarMode;
+
+    let mut state = AppState::default();
+    assert_eq!(
+        state.config.controller.lightbar_mode,
+        ControllerLightbarMode::KeepDockedColor
+    );
+
+    // Bluetooth is Unavailable by default => 3 BT rows; Controller rows start at index 3:
+    // 3=Test, 4=ButtonPrompts, 5=HdmiCec, 6=AutoHideCursor, 7=TrackpadClick, 8=LightbarMode.
+    state.open_settings_category(
+        SettingsCategory::ControllersAndBluetooth,
+        SettingsPane::Content { index: 8 },
+    );
+    let _ = state.drain_commands();
+
+    state.handle_action(NavAction::Confirm);
+    assert_eq!(
+        state.config.controller.lightbar_mode,
+        ControllerLightbarMode::GameControlled
+    );
+    assert_eq!(
+        state.drain_commands(),
+        vec![AppCommand::SaveConfig, AppCommand::SyncControllerProfiles]
+    );
+
+    state.handle_action(NavAction::Right);
+    assert_eq!(
+        state.config.controller.lightbar_mode,
+        ControllerLightbarMode::Off
+    );
+    assert_eq!(
+        state.drain_commands(),
+        vec![AppCommand::SaveConfig, AppCommand::SyncControllerProfiles]
+    );
+
+    state.handle_action(NavAction::Left);
+    assert_eq!(
+        state.config.controller.lightbar_mode,
+        ControllerLightbarMode::GameControlled
+    );
+    assert_eq!(
+        state.drain_commands(),
+        vec![AppCommand::SaveConfig, AppCommand::SyncControllerProfiles]
+    );
+}
+
+#[test]
+fn end_game_task_tile_appears_when_session_active_and_quits_via_confirmation() {
+    let config = AppConfig {
+        hosts: vec![HostConfig::new("h1", "Gaming PC", "192.0.2.10")],
+        ..AppConfig::default()
+    };
+    let mut state = AppState::new(config);
+    state.apply_moonlight_event(MoonlightEvent::HostStatusChanged {
+        host_id: "h1".to_owned(),
+        online: true,
+    });
+    state.apply_moonlight_event(MoonlightEvent::AppsLoaded {
+        host_id: "h1".to_owned(),
+        apps: Ok(vec!["Steam Big Picture".to_owned()]),
+    });
+
+    // Navigate Home -> Moonlight -> Gaming PC.
+    state.handle_action(NavAction::Confirm);
+    state.handle_action(NavAction::Confirm);
+    assert_eq!(state.tiles.len(), 1);
+
+    // Start Steam Big Picture -> End Game / Task tile appears at index 1.
+    state.activate_tile(0);
+    let _ = state.drain_commands();
+    assert_eq!(state.tiles.len(), 2);
+    assert_eq!(state.tiles[1].title, "End Game / Task");
+
+    // Activating End Game / Task opens a confirmation modal defaulting to Cancel.
+    state.activate_tile(1);
+    assert_eq!(
+        state.pending_confirm,
+        Some(PendingConfirm::Modal {
+            action: ConfirmAction::QuitHostApp {
+                host_id: "h1".to_owned(),
+                host_name: "Gaming PC".to_owned(),
+                app_name: Some("Steam Big Picture".to_owned()),
+            },
+            confirm_focused: false,
+        })
+    );
+    assert_eq!(state.drain_commands(), Vec::<AppCommand>::new());
+
+    // Confirming emits AppCommand::QuitHostApp.
+    state.handle_action(NavAction::Right);
+    state.handle_action(NavAction::Confirm);
+    assert_eq!(
+        state.drain_commands(),
+        vec![AppCommand::QuitHostApp {
+            host_id: "h1".to_owned(),
+        }]
+    );
+
+    // QuitFinished(Ok(())) clears running state and removes the End Game / Task tile.
+    state.apply_moonlight_event(MoonlightEvent::QuitFinished {
+        host_id: "h1".to_owned(),
+        host_name: "Gaming PC".to_owned(),
+        result: Ok(()),
+    });
+    assert_eq!(state.tiles.len(), 1);
+    assert_eq!(state.tiles[0].status, TileStatus::Online);
 }

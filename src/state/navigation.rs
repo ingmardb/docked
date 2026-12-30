@@ -377,23 +377,23 @@ impl SystemSettingRow {
 /// Focusable items inside [`SettingsCategory::Power`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerMenuItem {
+    /// Cleanly exit the launcher to a login terminal (exit code 0).
+    ExitToTerminal,
     /// Suspend to RAM.
     Suspend,
     /// Restart (requires modal confirmation).
     Reboot,
     /// Shut down (requires modal confirmation).
     PowerOff,
-    /// Cleanly exit the launcher to a login terminal (exit code 0).
-    ExitToTerminal,
 }
 
 impl PowerMenuItem {
     /// Ordered list of all power menu items.
     pub const ALL: [Self; 4] = [
+        Self::ExitToTerminal,
         Self::Suspend,
         Self::Reboot,
         Self::PowerOff,
-        Self::ExitToTerminal,
     ];
 
     /// Resolves a zero-based index to a [`PowerMenuItem`].

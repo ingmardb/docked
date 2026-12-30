@@ -11,7 +11,7 @@ use tokio::sync::oneshot;
 
 const MAX_CAPTURED_STDERR_BYTES: usize = 4096;
 
-use crate::config::{DEFAULT_MOONLIGHT_BIN, StreamSettings};
+use crate::config::{ControllerLightbarMode, DEFAULT_MOONLIGHT_BIN, StreamSettings};
 use crate::error::MoonlightError;
 
 pub mod conf;
@@ -108,6 +108,12 @@ pub fn build_list_args(address: &str) -> Vec<String> {
 #[must_use]
 pub fn build_pair_args(address: &str) -> Vec<String> {
     vec!["pair".to_owned(), address.to_owned()]
+}
+
+/// Builds CLI arguments for `moonlight quit <address>` (terminates the active remote app/session).
+#[must_use]
+pub fn build_quit_args(address: &str) -> Vec<String> {
+    vec!["quit".to_owned(), address.to_owned()]
 }
 
 /// Builds CLI arguments for `moonlight stream <address> <app> [flags]`, passing every
@@ -388,7 +394,37 @@ pub async fn list_apps(binary: &str, address: &str) -> Result<Vec<String>, Moonl
     Ok(parse_app_list(&stdout))
 }
 
+/// Executes `moonlight quit <address>` to terminate the currently running remote application
+/// (such as Steam Big Picture or a game) on the streaming host.
+///
+/// # Errors
+///
+/// Returns [`MoonlightError::BinaryNotFound`] if `binary` is missing, or
+/// [`MoonlightError::CommandFailed`] if Moonlight exits with a non-zero status.
+pub async fn quit_app(binary: &str, address: &str) -> Result<(), MoonlightError> {
+    let args = build_quit_args(address);
+    let output = build_captured_command(binary, &args)
+        .output()
+        .await
+        .map_err(|err| map_spawn_error(binary, "moonlight quit", err))?;
+
+    if !output.status.success() {
+        let stderr = capture_error_output(&output.stderr, &output.stdout);
+        return Err(MoonlightError::CommandFailed {
+            command: format!("{binary} quit {address}"),
+            code: output.status.code(),
+            stderr,
+        });
+    }
+
+    Ok(())
+}
+
 /// Executes `moonlight stream <address> <app> [flags]` and waits for the stream to exit.
+///
+/// Applies any SDL2 environment overrides required by `lightbar_mode` (such as disabling
+/// `PlayStation` `hidraw` HIDAPI in `KeepDockedColor` mode to prevent kernel `hid-playstation`
+/// vs. SDL2 LED flickering and Bluetooth `SetControllerLED` frametime spikes).
 ///
 /// Stdout is discarded and stderr is capped to a small rolling tail buffer so multi-hour streams
 /// never accumulate unbounded log data in RAM.
@@ -403,14 +439,19 @@ pub async fn stream_app(
     app: &str,
     settings: &StreamSettings,
     display_mode: Option<(u32, u32, u32)>,
+    lightbar_mode: ControllerLightbarMode,
 ) -> Result<(), MoonlightError> {
     let args = build_stream_args_with_display(address, app, settings, display_mode);
-    let mut child = Command::new(binary)
-        .args(&args)
+    let mut cmd = Command::new(binary);
+    cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    for &(key, value) in lightbar_mode.moonlight_env_overrides() {
+        cmd.env(key, value);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|err| map_spawn_error(binary, "moonlight stream", err))?;
 
@@ -715,5 +756,13 @@ Elden Ring
         let data = b"0123456789abcdef";
         let tail = read_bounded_tail(&data[..], 6).await;
         assert_eq!(tail, b"abcdef");
+    }
+
+    #[test]
+    fn build_quit_args_targets_host_address() {
+        assert_eq!(
+            build_quit_args("192.0.2.10"),
+            vec!["quit".to_owned(), "192.0.2.10".to_owned()]
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! Lightweight diagnostic performance overlay (FPS, frame time, activity state, gamepads, RSS)
+//! Lightweight diagnostic performance overlay (FPS, frame time, activity state, gamepads, CPU, RSS)
 //! and pure reactive repaint-gate scheduling helpers.
 
 use std::fmt::Write as _;
@@ -6,13 +6,15 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, CornerRadius, Margin, RichText, Stroke};
 
+use crate::system::resources::CpuSample;
+#[cfg(target_os = "linux")]
+use crate::system::resources::parse_proc_stat_cpu;
 use crate::ui::theme;
 
 const FRAME_SAMPLE_CAPACITY: usize = 60;
 const DEFAULT_DISPLAY_HZ: u32 = 60;
 const RSS_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const HUD_TEXT_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
-const DEFAULT_LINUX_PAGE_SIZE: u64 = 4096;
 
 /// Returns the native frame interval (ms) matching the active display refresh rate so
 /// animations at 30 Hz do not over-poll ahead of Wayland vsync.
@@ -163,7 +165,7 @@ pub fn evaluate_repaint_gate(input: RepaintGateInput) -> RepaintDecision {
     }
 }
 
-/// Rolling frame-time ring buffer and ~1 Hz Linux RSS sampler for the diagnostic perf HUD.
+/// Rolling frame-time ring buffer and ~1 Hz Linux CPU/RSS sampler for the diagnostic perf HUD.
 pub(crate) struct PerfStatsTracker {
     frame_work_ms: [f32; FRAME_SAMPLE_CAPACITY],
     sample_count: usize,
@@ -172,6 +174,8 @@ pub(crate) struct PerfStatsTracker {
     ts_cursor: usize,
     last_rss_sample: Option<Instant>,
     cached_rss_bytes: Option<u64>,
+    prev_cpu_sample: Option<(u64, CpuSample)>,
+    cached_cpu_percent: Option<f32>,
     last_text_refresh: Option<Instant>,
     last_state: ActivityState,
     last_gamepads: usize,
@@ -189,6 +193,8 @@ impl Default for PerfStatsTracker {
             ts_cursor: 0,
             last_rss_sample: None,
             cached_rss_bytes: None,
+            prev_cpu_sample: None,
+            cached_cpu_percent: None,
             last_text_refresh: None,
             last_state: ActivityState::Idle,
             last_gamepads: usize::MAX,
@@ -244,19 +250,25 @@ impl PerfStatsTracker {
             .count()
     }
 
-    /// Refreshes cached RSS (~1 Hz on Linux) and formatted display strings (~4 Hz or on change).
+    /// Refreshes cached CPU/RSS (~1 Hz on Linux) and formatted display strings (~4 Hz or on change).
     pub(crate) fn refresh_display(
         &mut self,
         now: Instant,
         state: ActivityState,
         connected_gamepads: usize,
     ) {
-        let should_sample_rss = self
+        let should_sample = self
             .last_rss_sample
             .is_none_or(|prev| now.saturating_duration_since(prev) >= RSS_SAMPLE_INTERVAL);
-        if should_sample_rss {
+        if should_sample {
             self.last_rss_sample = Some(now);
             self.cached_rss_bytes = read_process_rss_bytes();
+            if let Some(curr) = read_process_cpu_sample() {
+                if let Some(prev) = self.prev_cpu_sample {
+                    self.cached_cpu_percent = process_cpu_usage_percent(prev, curr);
+                }
+                self.prev_cpu_sample = Some(curr);
+            }
         }
 
         let state_changed = state != self.last_state || connected_gamepads != self.last_gamepads;
@@ -280,18 +292,21 @@ impl PerfStatsTracker {
             );
 
             self.line2_buf.clear();
+            let _ = write!(self.line2_buf, "Pads: {connected_gamepads}");
+            if let Some(cpu_pct) = self.cached_cpu_percent {
+                let _ = write!(self.line2_buf, "  •  CPU: {cpu_pct:.1}%");
+            } else {
+                self.line2_buf.push_str("  •  CPU: N/A");
+            }
             if let Some(rss) = self.cached_rss_bytes {
                 #[expect(
                     clippy::cast_precision_loss,
                     reason = "process RSS in bytes is well below 2^52 for MiB display"
                 )]
                 let rss_mib = rss as f64 / (1024.0 * 1024.0);
-                let _ = write!(
-                    self.line2_buf,
-                    "Pads: {connected_gamepads}  •  RSS: {rss_mib:.1} MiB"
-                );
+                let _ = write!(self.line2_buf, "  •  RSS: {rss_mib:.1} MiB");
             } else {
-                let _ = write!(self.line2_buf, "Pads: {connected_gamepads}  •  RSS: N/A");
+                self.line2_buf.push_str("  •  RSS: N/A");
             }
         }
     }
@@ -343,15 +358,69 @@ pub fn parse_statm_rss_bytes(statm_contents: &str, page_size: u64) -> Option<u64
     resident_pages.checked_mul(page_size)
 }
 
+/// Parses resident set size (in bytes) from Linux `/proc/self/status` (`VmRSS: <kB> kB`),
+/// which is independent of kernel page size (4 KiB vs 16 KiB on Raspberry Pi 5 / ARM64).
+#[must_use]
+pub fn parse_proc_status_vm_rss_bytes(status_contents: &str) -> Option<u64> {
+    for line in status_contents.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return kib.checked_mul(1024);
+        }
+    }
+    None
+}
+
+/// Parses process CPU jiffies (`utime + stime`) from Linux `/proc/self/stat`.
+#[must_use]
+pub fn parse_proc_self_stat_ticks(stat_contents: &str) -> Option<u64> {
+    let (_, after_comm) = stat_contents.rsplit_once(')')?;
+    let mut fields = after_comm.split_whitespace();
+    let utime = fields.nth(11)?.parse::<u64>().ok()?;
+    let stime = fields.next()?.parse::<u64>().ok()?;
+    Some(utime.saturating_add(stime))
+}
+
+/// Computes process CPU share (`0.0..=100.0`) of total system CPU capacity from two
+/// consecutive `(proc_ticks, system_cpu_sample)` snapshots.
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "CPU utilization percentage for diagnostic display"
+)]
+pub fn process_cpu_usage_percent(prev: (u64, CpuSample), curr: (u64, CpuSample)) -> Option<f32> {
+    let sys_delta = curr.1.total.checked_sub(prev.1.total)?;
+    if sys_delta == 0 {
+        return None;
+    }
+    let proc_delta = curr.0.saturating_sub(prev.0);
+    Some(((proc_delta as f64 / sys_delta as f64) * 100.0).clamp(0.0, 100.0) as f32)
+}
+
 fn read_process_rss_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        let content = std::fs::read_to_string("/proc/self/statm").ok()?;
-        parse_statm_rss_bytes(&content, DEFAULT_LINUX_PAGE_SIZE)
+        let content = std::fs::read_to_string("/proc/self/status").ok()?;
+        parse_proc_status_vm_rss_bytes(&content)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = DEFAULT_LINUX_PAGE_SIZE;
+        None
+    }
+}
+
+fn read_process_cpu_sample() -> Option<(u64, CpuSample)> {
+    #[cfg(target_os = "linux")]
+    {
+        let proc_raw = std::fs::read_to_string("/proc/self/stat").ok()?;
+        let sys_raw = std::fs::read_to_string("/proc/stat").ok()?;
+        let proc_ticks = parse_proc_self_stat_ticks(&proc_raw)?;
+        let (sys_sample, _) = parse_proc_stat_cpu(&sys_raw)?;
+        Some((proc_ticks, sys_sample))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
         None
     }
 }
@@ -461,6 +530,45 @@ mod tests {
         assert_eq!(parse_statm_rss_bytes(sample, 4096), Some(8192 * 4096));
         assert_eq!(parse_statm_rss_bytes("only_one_field", 4096), None);
         assert_eq!(parse_statm_rss_bytes("123 not_a_num", 4096), None);
+    }
+
+    #[test]
+    fn parse_proc_status_vm_rss_bytes_parses_kib_to_bytes() {
+        let sample = "Name:\tdocked\nVmSize:\t  512000 kB\nVmRSS:\t   42180 kB\nThreads:\t3\n";
+        assert_eq!(parse_proc_status_vm_rss_bytes(sample), Some(42_180 * 1024));
+        assert_eq!(parse_proc_status_vm_rss_bytes("Name:\tdocked\n"), None);
+        assert_eq!(
+            parse_proc_status_vm_rss_bytes("VmRSS:\tnot_a_num kB\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_proc_self_stat_ticks_handles_spaces_and_parens_in_comm() {
+        let sample = "1234 (docked (ui)) S 1 1234 1234 0 -1 4194304 100 0 0 0 42 8 0 0 20 0 3 0\n";
+        assert_eq!(parse_proc_self_stat_ticks(sample), Some(50));
+        assert_eq!(parse_proc_self_stat_ticks("1234 (docked) S 1 2"), None);
+    }
+
+    #[test]
+    fn process_cpu_usage_percent_computes_ratio() {
+        let prev = (
+            100,
+            CpuSample {
+                total: 1000,
+                idle: 800,
+            },
+        );
+        let curr = (
+            125,
+            CpuSample {
+                total: 1100,
+                idle: 875,
+            },
+        );
+        let pct = process_cpu_usage_percent(prev, curr).expect("valid delta");
+        assert!((pct - 25.0).abs() < 0.01);
+        assert_eq!(process_cpu_usage_percent(prev, prev), None);
     }
 
     #[test]

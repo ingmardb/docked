@@ -2,7 +2,7 @@
 //! and Linux `DRM` external display hotplug/wake edge detection (`/sys/class/drm/card*-*/status`).
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::SystemError;
 use crate::system::run_linux_command;
@@ -463,6 +463,87 @@ pub fn read_system_external_drm_statuses() -> BTreeMap<String, DrmConnectorStatu
     }
 }
 
+/// Reusable zero-allocation external `DRM` connector wake probe.
+///
+/// Discovers `/sys/class/drm/card*-*/status` paths once at startup and polls them in place
+/// without `read_dir` or `BTreeMap` allocations, always tracking `Connected -> Disconnected`
+/// transitions so `OnDisplayWake` re-arms reliably.
+#[derive(Debug, Default)]
+pub struct DrmConnectorProbe {
+    paths: Vec<(String, PathBuf)>,
+    last_statuses: Vec<DrmConnectorStatus>,
+    initialized: bool,
+}
+
+impl DrmConnectorProbe {
+    /// Discovers external `DRM` connector status paths under `drm_dir` once.
+    #[must_use]
+    pub fn discover_in_dir(drm_dir: &Path) -> Self {
+        let mut paths = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(drm_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if is_external_drm_connector(&name) {
+                    paths.push((name, entry.path().join("status")));
+                }
+            }
+        }
+        let len = paths.len();
+        Self {
+            paths,
+            last_statuses: vec![DrmConnectorStatus::Unknown; len],
+            initialized: false,
+        }
+    }
+
+    /// Discovers external `DRM` connector status paths under `/sys/class/drm` on Linux
+    /// (empty on other platforms).
+    #[must_use]
+    pub fn discover_system() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self::discover_in_dir(Path::new("/sys/class/drm"))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::default()
+        }
+    }
+
+    /// Returns `true` when no external `DRM` connectors were discovered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+
+    /// Polls all discovered connector `status` files in place and returns `true` if any
+    /// external connector transitioned from [`DrmConnectorStatus::Disconnected`] to
+    /// [`DrmConnectorStatus::Connected`].
+    ///
+    /// The very first call seeds the baseline without firing a wake trigger.
+    pub fn poll_wake_edge(&mut self) -> bool {
+        let mut woke = false;
+        for ((_, status_path), prev) in self.paths.iter().zip(self.last_statuses.iter_mut()) {
+            let current = std::fs::read_to_string(status_path)
+                .map_or(DrmConnectorStatus::Unknown, |raw| {
+                    parse_drm_connector_status(&raw)
+                });
+            if self.initialized
+                && *prev == DrmConnectorStatus::Disconnected
+                && current == DrmConnectorStatus::Connected
+            {
+                woke = true;
+            }
+            *prev = current;
+        }
+        if !self.initialized {
+            self.initialized = true;
+            return false;
+        }
+        woke
+    }
+}
+
 /// Detects `disconnected -> connected` external display wake edges across `/sys/class/drm`.
 #[derive(Debug, Default)]
 pub struct DrmWakeDetector {
@@ -661,5 +742,38 @@ mod tests {
             Some(&DrmConnectorStatus::Connected)
         );
         assert!(!statuses.contains_key("card0-eDP-1"));
+    }
+
+    #[test]
+    fn drm_connector_probe_tracks_disconnect_and_rearms_wake_edge() {
+        let unique = format!(
+            "docked-drm-probe-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let hdmi = dir.join("card0-HDMI-A-1");
+        std::fs::create_dir_all(&hdmi).unwrap();
+        let status_file = hdmi.join("status");
+        std::fs::write(&status_file, "connected\n").unwrap();
+
+        let mut probe = DrmConnectorProbe::discover_in_dir(&dir);
+        assert!(!probe.is_empty());
+        // First poll establishes Connected baseline without firing.
+        assert!(!probe.poll_wake_edge());
+        // Staying Connected does not fire.
+        assert!(!probe.poll_wake_edge());
+        // Disconnecting re-arms the detector without firing.
+        std::fs::write(&status_file, "disconnected\n").unwrap();
+        assert!(!probe.poll_wake_edge());
+        // Reconnecting fires the wake edge.
+        std::fs::write(&status_file, "connected\n").unwrap();
+        assert!(probe.poll_wake_edge());
+        // Staying Connected again does not re-fire.
+        assert!(!probe.poll_wake_edge());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

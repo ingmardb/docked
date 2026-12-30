@@ -196,6 +196,15 @@ pub enum TileAction {
         /// Application title returned by `moonlight list`.
         app_name: String,
     },
+    /// Terminate the active remote Moonlight application/session on the given host.
+    QuitMoonlightApp {
+        /// Configured host ID.
+        host_id: String,
+        /// Host display name.
+        host_name: String,
+        /// Optional name of the running app.
+        app_name: Option<String>,
+    },
     /// Send a Wake-on-LAN magic packet to an offline host.
     WakeHost {
         /// Configured host ID.
@@ -348,6 +357,11 @@ pub enum AppCommand {
         host_id: String,
         /// Application title.
         app_name: String,
+    },
+    /// Run `moonlight quit` to end the currently running remote app/session on `host_id`.
+    QuitHostApp {
+        /// Configured host ID.
+        host_id: String,
     },
     /// Clone and install a GitHub addon from `repo_url`.
     InstallAddon {
@@ -525,6 +539,15 @@ pub enum ConfirmAction {
         /// Display name of the host to shut down.
         host_name: String,
     },
+    /// End the currently running remote app/session on a Moonlight host via `moonlight quit`.
+    QuitHostApp {
+        /// Configured host ID.
+        host_id: String,
+        /// Display name of the host.
+        host_name: String,
+        /// Optional name of the running app.
+        app_name: Option<String>,
+    },
     /// Forget a saved Wi-Fi connection profile.
     ForgetWifi {
         /// SSID to forget.
@@ -582,6 +605,7 @@ impl ConfirmAction {
             Self::Suspend => "Suspend System?",
             Self::RemoveHost { .. } => "Remove Streaming Host?",
             Self::ShutdownHost { .. } => "Shut Down Host PC?",
+            Self::QuitHostApp { .. } => "End Game / Task?",
             Self::ForgetWifi { .. } => "Forget Wi-Fi Network?",
             Self::DisconnectWifi => "Disconnect Wi-Fi?",
             Self::DisableWifi => "Turn Off Wi-Fi?",
@@ -609,6 +633,18 @@ impl ConfirmAction {
             Self::ShutdownHost { host_name, .. } => {
                 format!("Run the remote shutdown command for '{host_name}'?")
             }
+            Self::QuitHostApp {
+                host_name,
+                app_name,
+                ..
+            } => match app_name.as_deref() {
+                Some(app) => format!(
+                    "End '{app}' running on '{host_name}'? Any unsaved progress in the remote app may be lost."
+                ),
+                None => format!(
+                    "End the active game or task running on '{host_name}'? Any unsaved progress may be lost."
+                ),
+            },
             Self::ForgetWifi { ssid } => {
                 format!("Disconnect from '{ssid}' and delete the saved Wi-Fi password?")
             }
@@ -655,6 +691,7 @@ impl ConfirmAction {
     pub const fn confirm_button_label(&self) -> &'static str {
         match self {
             Self::PowerOff | Self::ShutdownHost { .. } => "Shut Down",
+            Self::QuitHostApp { .. } => "End Task",
             Self::Reboot => "Restart",
             Self::Suspend => "Suspend",
             Self::RemoveHost { .. } => "Remove Host",
@@ -1422,6 +1459,24 @@ impl AppState {
                     Err(err) => format!("Shutdown failed for {host_name}: {err}"),
                 });
             }
+            MoonlightEvent::QuitFinished {
+                host_id,
+                host_name,
+                result,
+            } => match result {
+                Ok(()) => {
+                    if let Some(sess) = self.host_sessions.get_mut(&host_id) {
+                        sess.current_game_id = 0;
+                        sess.is_busy = false;
+                        sess.last_launched_app = None;
+                    }
+                    self.status_banner = Some(format!("Ended running task on {host_name}"));
+                    self.rebuild_tiles();
+                }
+                Err(err) => {
+                    self.status_banner = Some(format!("Could not end task on {host_name}: {err}"));
+                }
+            },
             MoonlightEvent::PairPin { host_id, pin } => {
                 if let Some(modal) = self.pairing_modal.as_mut()
                     && modal.host_id == host_id
@@ -1974,6 +2029,13 @@ impl AppState {
                 self.status_banner = Some(format!("Sending shutdown command to {host_name}..."));
                 self.pending_commands
                     .push(AppCommand::ShutdownHost { host_id });
+            }
+            ConfirmAction::QuitHostApp {
+                host_id, host_name, ..
+            } => {
+                self.status_banner = Some(format!("Ending running task on {host_name}..."));
+                self.pending_commands
+                    .push(AppCommand::QuitHostApp { host_id });
             }
             ConfirmAction::RemoveHost { host_index, .. } => {
                 if host_index < self.config.hosts.len() {
@@ -2557,6 +2619,17 @@ impl AppState {
                 self.pending_commands
                     .push(AppCommand::LaunchStream { host_id, app_name });
             }
+            TileAction::QuitMoonlightApp {
+                host_id,
+                host_name,
+                app_name,
+            } => {
+                self.open_confirm_modal(ConfirmAction::QuitHostApp {
+                    host_id,
+                    host_name,
+                    app_name,
+                });
+            }
             TileAction::WakeHost { host_id } => {
                 self.trigger_wake_host(&host_id);
             }
@@ -2977,6 +3050,10 @@ impl AppState {
         tiles
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds pairing, app list, End Game / Task, refresh, and wake tiles for a Moonlight host"
+    )]
     fn build_moonlight_host_apps_tiles(&self, host_id: &str) -> Vec<LibraryTile> {
         let Some((host_idx, host)) = self
             .config
@@ -3021,7 +3098,7 @@ impl AppState {
                 .and_then(|s| s.last_launched_app.as_deref())
                 .filter(|launched| apps.iter().any(|a| a == launched));
 
-            return apps
+            let mut tiles: Vec<LibraryTile> = apps
                 .iter()
                 .map(|app| {
                     let is_running = session_active
@@ -3050,6 +3127,30 @@ impl AppState {
                     }
                 })
                 .collect();
+
+            if session_active {
+                let running_name = matched_launched.map(str::to_owned);
+                let subtitle = match running_name.as_deref() {
+                    Some(app) => format!("Quit {app} on {}", host.name),
+                    None => format!("Quit active app on {}", host.name),
+                };
+                tiles.push(LibraryTile {
+                    id: format!("moonlight-quit-{}", host.id),
+                    title: "End Game / Task".to_owned(),
+                    subtitle,
+                    kind: TileKind::Moonlight,
+                    status: TileStatus::Running,
+                    accent_rgb: [239, 68, 68],
+                    icon_path: None,
+                    action: TileAction::QuitMoonlightApp {
+                        host_id: host.id.clone(),
+                        host_name: host.name.clone(),
+                        app_name: running_name,
+                    },
+                });
+            }
+
+            return tiles;
         }
 
         if reach == HostReachability::Online {
@@ -3610,6 +3711,7 @@ impl AppState {
         let host_id = match &tile.action {
             TileAction::OpenMoonlightHost { host_id }
             | TileAction::LaunchMoonlightApp { host_id, .. }
+            | TileAction::QuitMoonlightApp { host_id, .. }
             | TileAction::WakeHost { host_id }
             | TileAction::RefreshHost { host_id }
             | TileAction::PairHost { host_id } => Some(host_id.as_str()),

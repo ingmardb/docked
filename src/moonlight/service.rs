@@ -9,21 +9,37 @@ use eframe::egui;
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinSet;
 
-use crate::config::{AppConfig, AppLanguage, HostConfig, StreamSettings};
+use crate::config::{AppConfig, AppLanguage, ControllerLightbarMode, HostConfig, StreamSettings};
 use crate::moonlight::discovery::{self, DiscoveredHost};
 use crate::moonlight::wol::{
-    DEFAULT_PROBE_TIMEOUT, MacAddress, discover_host_mac, fetch_serverinfo, is_host_online,
-    send_magic_packet,
+    DEFAULT_PROBE_TIMEOUT, MacAddress, discover_host_mac, discover_host_mac_arp_only,
+    fetch_serverinfo, probe_host_serverinfo, send_magic_packet,
 };
 use crate::moonlight::{
-    AppsLoadError, classify_list_apps_error, conf, list_apps, pair_host, resolve_moonlight_binary,
-    stream_app,
+    AppsLoadError, classify_list_apps_error, conf, list_apps, pair_host, quit_app,
+    resolve_moonlight_binary, stream_app,
 };
 
 const FAST_HOST_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const IDLE_HOST_POLL_INTERVAL: Duration = Duration::from_secs(20);
 const PERF_IDLE_HOST_POLL_INTERVAL: Duration = Duration::from_secs(45);
 const FAST_POLL_WINDOW: Duration = Duration::from_secs(60);
+
+/// Returns `true` when `mDNS` host discovery should launch immediately at startup (no hosts saved).
+#[must_use]
+pub const fn should_start_mdns_immediately(saved_host_count: usize) -> bool {
+    saved_host_count == 0
+}
+
+/// Returns `true` when a one-shot post-probe `mDNS` burst should run after the first host poll
+/// (to recover DHCP IP changes when at least one saved host probed offline).
+#[must_use]
+pub const fn should_trigger_post_probe_mdns(
+    already_triggered: bool,
+    any_host_offline: bool,
+) -> bool {
+    !already_triggered && any_host_offline
+}
 
 /// Returns the idle host polling interval adjusted for Performance Mode.
 #[must_use]
@@ -65,6 +81,15 @@ pub enum MoonlightEvent {
     },
     /// Result of executing a host's remote shutdown command.
     HostShutdownFinished {
+        /// Identifier of the target host.
+        host_id: String,
+        /// Display name of the target host.
+        host_name: String,
+        /// `Ok(())` on success or an error description.
+        result: Result<(), String>,
+    },
+    /// Result of terminating the active remote app/session on a host via `moonlight quit`.
+    QuitFinished {
         /// Identifier of the target host.
         host_id: String,
         /// Display name of the target host.
@@ -128,12 +153,27 @@ pub enum MoonlightEvent {
 
 /// Shared suspension coordinator that pauses gamepad polling, background network/system pollers,
 /// and UI rendering while an external child process (Moonlight stream or addon) is active.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct StreamSuspension {
     active: AtomicBool,
+    gamepad_released: AtomicBool,
+    gamepad_released_notify: Notify,
     async_notify: Notify,
     sync_lock: Mutex<bool>,
     sync_cvar: Condvar,
+}
+
+impl Default for StreamSuspension {
+    fn default() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            gamepad_released: AtomicBool::new(true),
+            gamepad_released_notify: Notify::new(),
+            async_notify: Notify::new(),
+            sync_lock: Mutex::new(false),
+            sync_cvar: Condvar::new(),
+        }
+    }
 }
 
 impl StreamSuspension {
@@ -147,6 +187,38 @@ impl StreamSuspension {
     #[must_use]
     pub fn is_active(&self) -> bool {
         self.active.load(Ordering::Acquire)
+    }
+
+    /// Marks whether the launcher's `gilrs` gamepad listener has closed its `/dev/input/event*`
+    /// file descriptors so child processes (like Moonlight's SDL2) can open controllers cleanly.
+    pub fn set_gamepad_released(&self, released: bool) {
+        self.gamepad_released.store(released, Ordering::Release);
+        if released {
+            self.gamepad_released_notify.notify_waiters();
+        }
+    }
+
+    /// Returns `true` when the launcher's gamepad listener is not currently holding input devices.
+    #[must_use]
+    pub fn is_gamepad_released(&self) -> bool {
+        self.gamepad_released.load(Ordering::Acquire)
+    }
+
+    /// Waits up to `timeout` for the launcher's gamepad listener to drop `gilrs` and close
+    /// `/dev/input/event*` before launching a Moonlight stream.
+    pub async fn wait_for_gamepad_released(&self, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while !self.is_gamepad_released() {
+            let notified = self.gamepad_released_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_gamepad_released() {
+                break;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                break;
+            }
+        }
     }
 
     /// Marks the launcher as suspended until the returned [`StreamSuspensionGuard`] is dropped.
@@ -192,6 +264,8 @@ impl StreamSuspension {
     pub async fn wait_until_resumed(&self, shutdown: &AtomicBool) {
         while self.is_active() && !shutdown.load(Ordering::Acquire) {
             let notified = self.async_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if !self.is_active() || shutdown.load(Ordering::Acquire) {
                 break;
             }
@@ -253,7 +327,7 @@ pub struct MoonlightService {
     suspension: Arc<StreamSuspension>,
     performance_mode: Arc<AtomicBool>,
     pair_cancel: Option<oneshot::Sender<()>>,
-    discovery_cancel: Option<oneshot::Sender<()>>,
+    discovery_cancel: Arc<Mutex<Option<oneshot::Sender<()>>>>,
 }
 
 impl MoonlightService {
@@ -279,6 +353,8 @@ impl MoonlightService {
         ));
         let poller_shutdown = Arc::new(AtomicBool::new(false));
         let performance_mode = Arc::new(AtomicBool::new(config.performance_mode));
+        let discovery_cancel = Arc::new(Mutex::new(None));
+        let immediate_mdns = should_start_mdns_immediately(config.hosts.len());
 
         let mut service = Self {
             runtime: runtime.clone(),
@@ -293,7 +369,7 @@ impl MoonlightService {
             suspension: Arc::clone(&suspension),
             performance_mode: Arc::clone(&performance_mode),
             pair_cancel: None,
-            discovery_cancel: None,
+            discovery_cancel: Arc::clone(&discovery_cancel),
         };
 
         // Resolve the Moonlight binary path off the UI thread so startup never blocks on PATH I/O.
@@ -318,6 +394,7 @@ impl MoonlightService {
         });
 
         runtime.spawn(run_host_poller(
+            runtime.clone(),
             hosts,
             moonlight_bin,
             poller_notify,
@@ -325,6 +402,8 @@ impl MoonlightService {
             poller_shutdown,
             suspension,
             performance_mode,
+            discovery_cancel,
+            immediate_mdns,
             tx,
             egui_ctx,
         ));
@@ -335,8 +414,11 @@ impl MoonlightService {
             }
         }
 
-        // Run a short bounded mDNS discovery burst on startup (auto-cancels on stream start).
-        service.start_discovery(discovery::STARTUP_DISCOVERY_DURATION);
+        // Only run immediate startup mDNS when no hosts are configured yet; when hosts are saved,
+        // `run_host_poller` triggers a one-shot mDNS burst only if a saved host probes offline.
+        if immediate_mdns {
+            service.start_discovery(discovery::STARTUP_DISCOVERY_DURATION);
+        }
 
         service
     }
@@ -344,51 +426,21 @@ impl MoonlightService {
     /// Starts a bounded `mDNS` browse strictly for `_nvstream._tcp.local.`, cancelling any prior
     /// discovery task and skipping immediately if a Moonlight stream is active.
     pub fn start_discovery(&mut self, duration: Duration) {
-        self.stop_discovery();
-        if self.suspension.is_active() {
-            return;
-        }
-
-        let (cancel_tx, cancel_rx) = oneshot::channel();
-        self.discovery_cancel = Some(cancel_tx);
-
-        let tx = self.tx.clone();
-        let ctx = self.egui_ctx.clone();
-        let suspension = Arc::clone(&self.suspension);
-
-        send_event(
-            &tx,
-            &ctx,
-            &suspension,
-            MoonlightEvent::DiscoveryStateChanged(true),
+        spawn_discovery_burst(
+            &self.runtime,
+            &self.discovery_cancel,
+            &self.suspension,
+            &self.tx,
+            &self.egui_ctx,
+            duration,
         );
-
-        self.runtime.spawn(async move {
-            let tx_found = tx.clone();
-            let ctx_found = ctx.clone();
-            let susp_found = Arc::clone(&suspension);
-            discovery::run_mdns_browse(duration, Arc::clone(&suspension), cancel_rx, move |host| {
-                send_event(
-                    &tx_found,
-                    &ctx_found,
-                    &susp_found,
-                    MoonlightEvent::HostDiscovered(host),
-                );
-            })
-            .await;
-
-            send_event(
-                &tx,
-                &ctx,
-                &suspension,
-                MoonlightEvent::DiscoveryStateChanged(false),
-            );
-        });
     }
 
     /// Stops any active `mDNS` host discovery browse cleanly.
     pub fn stop_discovery(&mut self) {
-        if let Some(cancel_tx) = self.discovery_cancel.take() {
+        if let Ok(mut guard) = self.discovery_cancel.lock()
+            && let Some(cancel_tx) = guard.take()
+        {
             let _ = cancel_tx.send(());
         }
     }
@@ -510,6 +562,55 @@ impl MoonlightService {
                     result,
                 },
             );
+            if succeeded {
+                if let Ok(mut guard) = fast_poll.lock() {
+                    *guard = Some(Instant::now() + FAST_POLL_WINDOW);
+                }
+                notify.notify_one();
+            }
+        });
+    }
+
+    /// Executes `moonlight quit <address>` asynchronously to end the currently running remote
+    /// game or application (e.g. Steam Big Picture) on `host`.
+    pub fn quit_host_app(&self, host: HostConfig) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let notify = Arc::clone(&self.poller_notify);
+        let fast_poll = Arc::clone(&self.fast_poll_until);
+        let suspension = Arc::clone(&self.suspension);
+        let binary = self.current_binary();
+
+        self.runtime.spawn(async move {
+            let result = quit_app(&binary, &host.address)
+                .await
+                .map_err(|err| err.to_string());
+            let succeeded = result.is_ok();
+
+            if let Some(info) = fetch_serverinfo(&host.address).await {
+                send_event(
+                    &tx,
+                    &ctx,
+                    &suspension,
+                    MoonlightEvent::HostSessionChanged {
+                        host_id: host.id.clone(),
+                        current_game_id: info.current_game_id,
+                        is_busy: info.is_busy,
+                    },
+                );
+            }
+
+            send_event(
+                &tx,
+                &ctx,
+                &suspension,
+                MoonlightEvent::QuitFinished {
+                    host_id: host.id,
+                    host_name: host.name,
+                    result,
+                },
+            );
+
             if succeeded {
                 if let Ok(mut guard) = fast_poll.lock() {
                     *guard = Some(Instant::now() + FAST_POLL_WINDOW);
@@ -651,6 +752,7 @@ impl MoonlightService {
         app_name: String,
         settings: StreamSettings,
         display_mode: Option<(u32, u32, u32)>,
+        lightbar_mode: ControllerLightbarMode,
     ) {
         if self.suspension.is_active() {
             return;
@@ -664,10 +766,23 @@ impl MoonlightService {
 
         self.runtime.spawn(async move {
             let suspension_guard = guard;
-            let error = stream_app(&binary, &host.address, &app_name, &settings, display_mode)
-                .await
-                .err()
-                .map(|err| err.to_string());
+            // Ensure the launcher's `gilrs` listener has dropped all `/dev/input/event*` fds
+            // before Moonlight's SDL2 opens controllers to prevent evdev/hidraw contention.
+            suspension
+                .wait_for_gamepad_released(Duration::from_millis(200))
+                .await;
+
+            let error = stream_app(
+                &binary,
+                &host.address,
+                &app_name,
+                &settings,
+                display_mode,
+                lightbar_mode,
+            )
+            .await
+            .err()
+            .map(|err| err.to_string());
 
             // Drop the guard before notifying so `suspension.is_active()` is false on wakeup.
             drop(suspension_guard);
@@ -736,12 +851,69 @@ impl Drop for MoonlightService {
     }
 }
 
+fn spawn_discovery_burst(
+    runtime: &tokio::runtime::Handle,
+    discovery_cancel: &Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    suspension: &Arc<StreamSuspension>,
+    tx: &mpsc::Sender<MoonlightEvent>,
+    ctx: &egui::Context,
+    duration: Duration,
+) {
+    if let Ok(mut guard) = discovery_cancel.lock()
+        && let Some(prev) = guard.take()
+    {
+        let _ = prev.send(());
+    }
+    if suspension.is_active() {
+        return;
+    }
+
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    if let Ok(mut guard) = discovery_cancel.lock() {
+        *guard = Some(cancel_tx);
+    }
+
+    let tx = tx.clone();
+    let ctx = ctx.clone();
+    let suspension = Arc::clone(suspension);
+
+    send_event(
+        &tx,
+        &ctx,
+        &suspension,
+        MoonlightEvent::DiscoveryStateChanged(true),
+    );
+
+    runtime.spawn(async move {
+        let tx_found = tx.clone();
+        let ctx_found = ctx.clone();
+        let susp_found = Arc::clone(&suspension);
+        discovery::run_mdns_browse(duration, Arc::clone(&suspension), cancel_rx, move |host| {
+            send_event(
+                &tx_found,
+                &ctx_found,
+                &susp_found,
+                MoonlightEvent::HostDiscovered(host),
+            );
+        })
+        .await;
+
+        send_event(
+            &tx,
+            &ctx,
+            &suspension,
+            MoonlightEvent::DiscoveryStateChanged(false),
+        );
+    });
+}
+
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "background poller coordinates host reachability, /serverinfo session polling, MAC discovery, and app refresh"
 )]
 async fn run_host_poller(
+    runtime: tokio::runtime::Handle,
     hosts: Arc<RwLock<Vec<HostConfig>>>,
     moonlight_bin: Arc<RwLock<String>>,
     notify: Arc<Notify>,
@@ -749,6 +921,8 @@ async fn run_host_poller(
     shutdown: Arc<AtomicBool>,
     suspension: Arc<StreamSuspension>,
     performance_mode: Arc<AtomicBool>,
+    discovery_cancel: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    mut startup_mdns_done: bool,
     tx: mpsc::Sender<MoonlightEvent>,
     ctx: egui::Context,
 ) {
@@ -770,12 +944,8 @@ async fn run_host_poller(
             for (idx, host) in snapshot.iter().enumerate() {
                 let address = host.address.clone();
                 probes.spawn(async move {
-                    let online = is_host_online(&address, DEFAULT_PROBE_TIMEOUT).await;
-                    let server_info = if online {
-                        fetch_serverinfo(&address).await
-                    } else {
-                        None
-                    };
+                    let (online, server_info) =
+                        probe_host_serverinfo(&address, DEFAULT_PROBE_TIMEOUT).await;
                     (idx, online, server_info)
                 });
             }
@@ -786,6 +956,21 @@ async fn run_host_poller(
                 if let Ok((idx, online, info)) = res {
                     results[idx] = (online, info);
                 }
+            }
+
+            let any_offline = results.iter().any(|(online, _)| !*online);
+            if should_trigger_post_probe_mdns(startup_mdns_done, any_offline) {
+                startup_mdns_done = true;
+                spawn_discovery_burst(
+                    &runtime,
+                    &discovery_cancel,
+                    &suspension,
+                    &tx,
+                    &ctx,
+                    discovery::STARTUP_DISCOVERY_DURATION,
+                );
+            } else {
+                startup_mdns_done = true;
             }
 
             for (host, (online, server_info)) in snapshot.iter().zip(results) {
@@ -847,7 +1032,7 @@ async fn run_host_poller(
                         let discovered_mac = match server_info.as_ref().and_then(|i| i.mac) {
                             Some(mac) => Some(mac),
                             None if host.mac_address.is_none() => {
-                                discover_host_mac(&host.address).await
+                                discover_host_mac_arp_only(&host.address).await
                             }
                             None => None,
                         };
@@ -985,6 +1170,17 @@ mod tests {
         assert!(idle_host_poll_interval(true) > idle_host_poll_interval(false));
     }
 
+    #[test]
+    fn conditional_startup_mdns_triggers_only_when_empty_or_saved_host_offline() {
+        assert!(should_start_mdns_immediately(0));
+        assert!(!should_start_mdns_immediately(1));
+        assert!(!should_start_mdns_immediately(3));
+
+        assert!(should_trigger_post_probe_mdns(false, true));
+        assert!(!should_trigger_post_probe_mdns(false, false));
+        assert!(!should_trigger_post_probe_mdns(true, true));
+    }
+
     #[tokio::test]
     async fn run_shutdown_command_reports_success_and_failure() {
         #[cfg(windows)]
@@ -999,5 +1195,25 @@ mod tests {
         let err_cmd = "echo boom >&2; exit 1";
         let err = run_shutdown_command(err_cmd).await.unwrap_err();
         assert!(err.contains("boom"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn stream_suspension_waits_for_gamepad_release_handshake() {
+        let suspension = StreamSuspension::new();
+        assert!(suspension.is_gamepad_released());
+
+        suspension.set_gamepad_released(false);
+        assert!(!suspension.is_gamepad_released());
+
+        let releaser = Arc::clone(&suspension);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            releaser.set_gamepad_released(true);
+        });
+
+        suspension
+            .wait_for_gamepad_released(Duration::from_millis(250))
+            .await;
+        assert!(suspension.is_gamepad_released());
     }
 }

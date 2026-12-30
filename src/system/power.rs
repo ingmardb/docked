@@ -250,6 +250,33 @@ pub fn parse_lid_closed(contents: &str) -> bool {
         .any(|tok| tok == "closed")
 }
 
+/// Discovers the first `/proc/acpi/button/lid/*/state` file on Linux (`None` on SBCs/desktops).
+#[must_use]
+pub fn discover_system_lid_state_path() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let entries = fs::read_dir("/proc/acpi/button/lid").ok()?;
+        for entry in entries.flatten() {
+            let state_path = entry.path().join("state");
+            if state_path.is_file() {
+                return Some(state_path);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Reads the laptop lid state synchronously from a previously discovered `state` file path.
+#[must_use]
+pub fn read_lid_closed_from_path(path: &Path) -> Option<bool> {
+    let contents = fs::read_to_string(path).ok()?;
+    Some(parse_lid_closed(&contents))
+}
+
 /// Reads the laptop lid state from `/proc/acpi/button/lid/*/state` on Linux (`None` if no lid).
 #[cfg_attr(
     not(target_os = "linux"),

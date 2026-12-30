@@ -256,34 +256,65 @@ pub async fn discover_host_mac(address: &str) -> Option<MacAddress> {
         return Some(mac);
     }
 
+    discover_host_mac_arp_only(address).await
+}
+
+/// Looks up a host's Wake-on-LAN MAC address strictly from the local OS ARP table without
+/// issuing an additional `/serverinfo` HTTP request (used when `/serverinfo` was already queried).
+pub(crate) async fn discover_host_mac_arp_only(address: &str) -> Option<MacAddress> {
     let ipv4 = resolve_ipv4(address).await?;
     lookup_os_arp_mac(ipv4).await
 }
 
-/// Fetches and parses `http://<address>:47989/serverinfo` for MAC and active session state.
-pub async fn fetch_serverinfo(address: &str) -> Option<ServerInfoSnapshot> {
-    let timeout = Duration::from_secs(2);
-    let mut stream =
-        tokio::time::timeout(timeout, TcpStream::connect((address, MOONLIGHT_HTTP_PORT)))
-            .await
-            .ok()?
-            .ok()?;
+/// Probes `address` on [`MOONLIGHT_HTTP_PORT`] using a single TCP connection, immediately
+/// fetching `GET /serverinfo` over that same socket when reachable.
+///
+/// Returns `(false, None)` if the TCP connect times out or is refused, or `(true, server_info)`
+/// if the host accepted the connection.
+pub async fn probe_host_serverinfo(
+    address: &str,
+    connect_timeout: Duration,
+) -> (bool, Option<ServerInfoSnapshot>) {
+    probe_host_serverinfo_on_port(address, MOONLIGHT_HTTP_PORT, connect_timeout).await
+}
 
-    let req = format!(
-        "GET /serverinfo HTTP/1.0\r\nHost: {address}:{MOONLIGHT_HTTP_PORT}\r\nConnection: close\r\n\r\n"
-    );
-    tokio::time::timeout(timeout, stream.write_all(req.as_bytes()))
+async fn probe_host_serverinfo_on_port(
+    address: &str,
+    port: u16,
+    connect_timeout: Duration,
+) -> (bool, Option<ServerInfoSnapshot>) {
+    let Ok(Ok(mut stream)) =
+        tokio::time::timeout(connect_timeout, TcpStream::connect((address, port))).await
+    else {
+        return (false, None);
+    };
+
+    let io_timeout = Duration::from_secs(2);
+    let req =
+        format!("GET /serverinfo HTTP/1.0\r\nHost: {address}:{port}\r\nConnection: close\r\n\r\n");
+    if tokio::time::timeout(io_timeout, stream.write_all(req.as_bytes()))
         .await
-        .ok()?
-        .ok()?;
+        .ok()
+        .and_then(Result::ok)
+        .is_none()
+    {
+        return (true, None);
+    }
 
     let mut buf = Vec::with_capacity(2048);
-    let _ = tokio::time::timeout(timeout, stream.take(16 * 1024).read_to_end(&mut buf)).await;
+    let _ = tokio::time::timeout(io_timeout, stream.take(16 * 1024).read_to_end(&mut buf)).await;
     if buf.is_empty() {
-        return None;
+        return (true, None);
     }
     let body = String::from_utf8_lossy(&buf);
-    Some(parse_serverinfo(&body))
+    (true, Some(parse_serverinfo(&body)))
+}
+
+/// Fetches and parses `http://<address>:47989/serverinfo` for MAC and active session state.
+pub async fn fetch_serverinfo(address: &str) -> Option<ServerInfoSnapshot> {
+    probe_host_serverinfo(address, Duration::from_secs(2))
+        .await
+        .1
 }
 
 async fn fetch_serverinfo_mac(address: &str) -> Option<MacAddress> {
@@ -417,6 +448,33 @@ mod tests {
 
         drop(listener);
         assert!(!is_tcp_reachable("127.0.0.1", port, Duration::from_millis(200)).await);
+    }
+
+    #[tokio::test]
+    async fn probe_host_serverinfo_reuses_single_tcp_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0_u8; 256];
+                let _ = sock.read(&mut req_buf).await;
+                let resp = "HTTP/1.0 200 OK\r\n\r\n<root><mac>AA:BB:CC:DD:EE:FF</mac><state>SUNSHINE_SERVER_FREE</state><currentgame>0</currentgame></root>";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (online, info) =
+            probe_host_serverinfo_on_port("127.0.0.1", port, Duration::from_millis(500)).await;
+        let _ = server.await;
+
+        assert!(online);
+        let info = info.expect("expected parsed serverinfo");
+        assert_eq!(
+            info.mac.map(|m| m.to_string()),
+            Some("AA:BB:CC:DD:EE:FF".to_owned())
+        );
+        assert!(!info.is_busy);
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! Async `tokio` background service for Linux system settings and low-overhead top-bar status polling.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,7 @@ use crate::system::ToolResult;
 use crate::system::audio::{self, AudioDiagnosticsReport, AudioSnapshot};
 use crate::system::bluetooth::{
     self, BluetoothCoordinator, BluetoothMode, BluetoothSnapshot, HuntAction,
+    ScanNonControllerCache,
 };
 use crate::system::controller_hw::{self, ControllerHwInfo};
 use crate::system::display::{self, DisplayOutput, ScreenBlankState};
@@ -31,7 +33,7 @@ use crate::system::wifi::{self, DeviceNetworkInfo, WifiSnapshot};
 
 const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const PERF_STATUS_POLL_INTERVAL: Duration = Duration::from_secs(90);
-const CTRL_HW_POLL_INTERVAL: Duration = Duration::from_secs(15);
+const CTRL_HW_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const PERF_CTRL_HW_POLL_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Returns the status-poller interval adjusted for Performance Mode.
@@ -214,6 +216,7 @@ pub struct SystemService {
     controller_cfg: Arc<RwLock<ControllerConfig>>,
     ctrl_notify: Arc<Notify>,
     ctrl_profile_gen: Arc<AtomicU64>,
+    connected_gamepads: Arc<AtomicUsize>,
     bt_cmd_tx: tokio_mpsc::UnboundedSender<BtManagerCommand>,
     power_cmd_tx: tokio_mpsc::UnboundedSender<PowerManagerCommand>,
     resource_prev_cpu: Arc<Mutex<Option<CpuSample>>>,
@@ -238,6 +241,7 @@ impl SystemService {
         let notify = Arc::new(Notify::new());
         let ctrl_notify = Arc::new(Notify::new());
         let ctrl_profile_gen = Arc::new(AtomicU64::new(0));
+        let connected_gamepads = Arc::new(AtomicUsize::new(0));
         let performance_mode = Arc::new(AtomicBool::new(initial_performance_mode));
         let emitted_cache = Arc::new(Mutex::new(EmittedSnapshotCache::default()));
         let controller_cfg = Arc::new(RwLock::new(initial_controller_cfg));
@@ -257,6 +261,7 @@ impl SystemService {
             Arc::clone(&controller_cfg),
             Arc::clone(&ctrl_notify),
             Arc::clone(&ctrl_profile_gen),
+            Arc::clone(&connected_gamepads),
             Arc::clone(&shutdown),
             Arc::clone(&suspension),
             Arc::clone(&performance_mode),
@@ -293,6 +298,7 @@ impl SystemService {
             controller_cfg,
             ctrl_notify,
             ctrl_profile_gen,
+            connected_gamepads,
             bt_cmd_tx,
             power_cmd_tx,
             resource_prev_cpu: Arc::new(Mutex::new(None)),
@@ -334,6 +340,12 @@ impl SystemService {
         auto_pair_mode: AutoPairDiscoveryMode,
         known_controllers: Vec<String>,
     ) {
+        let prev = self
+            .connected_gamepads
+            .swap(connected_gamepads, Ordering::AcqRel);
+        if prev != connected_gamepads {
+            self.ctrl_notify.notify_one();
+        }
         let _ = self.bt_cmd_tx.send(BtManagerCommand::UpdateContext {
             connected_gamepads,
             manual_ui_active,
@@ -1013,12 +1025,14 @@ impl Drop for SystemService {
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "background controller hardware worker owns shared config, notify, perf mode, and channel handles"
 )]
 async fn run_controller_hw_poller(
     controller_cfg: Arc<RwLock<ControllerConfig>>,
     notify: Arc<Notify>,
     profile_gen: Arc<AtomicU64>,
+    connected_gamepads: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
     suspension: Arc<StreamSuspension>,
     performance_mode: Arc<AtomicBool>,
@@ -1028,12 +1042,19 @@ async fn run_controller_hw_poller(
     let mut last_snapshot: Option<Vec<ControllerHwInfo>> = None;
     let mut last_applied_leds: HashMap<String, [u8; 3]> = HashMap::new();
     let mut slot_tracker = controller_hw::PlayerSlotTracker::default();
+    let mut cached_scan: Option<controller_hw::ControllerScanResult> = None;
+    let mut need_full_scan = true;
     let mut last_gen = profile_gen.load(Ordering::Acquire);
     let mut reported_led_error = false;
 
     while !shutdown.load(Ordering::Acquire) {
         if suspension.is_active() {
             suspension.wait_until_resumed(&shutdown).await;
+            // After returning from a Moonlight stream (where a game may have changed the
+            // lightbar via SDL2 HIDAPI), clear the applied cache so Docked cleanly restores
+            // its configured menu color.
+            last_applied_leds.clear();
+            need_full_scan = true;
             continue;
         }
 
@@ -1043,67 +1064,97 @@ async fn run_controller_hw_poller(
             last_gen = cur_gen;
             last_applied_leds.clear();
             reported_led_error = false;
+            need_full_scan = true;
+        }
+
+        // Park with zero periodic timer when no gamepads are connected and our last
+        // emitted snapshot was already empty.
+        if !user_changed_profile
+            && !need_full_scan
+            && connected_gamepads.load(Ordering::Acquire) == 0
+            && last_snapshot.as_ref().is_some_and(Vec::is_empty)
+        {
+            tokio::select! {
+                () = notify.notified() => {
+                    need_full_scan = true;
+                }
+                () = suspension.wait_for_change() => {}
+            }
+            continue;
         }
 
         let cfg_snapshot = controller_cfg
             .read()
             .map_or_else(|_| ControllerConfig::default(), |g| g.clone());
-        let mut tracker_snapshot = slot_tracker.clone();
+        let manages_leds = cfg_snapshot.lightbar_mode.manages_sysfs_leds();
 
-        let (ctrls, next_leds, updated_tracker) = tokio::task::spawn_blocking(move || {
-            let ctrls = controller_hw::scan_system_controllers_with_slots(
-                &cfg_snapshot,
-                &mut tracker_snapshot,
-            );
+        let (ctrls, next_leds) = if need_full_scan || cached_scan.is_none() {
+            let mut tracker_snapshot = slot_tracker.clone();
+            let (scan, updated_tracker) = tokio::task::spawn_blocking(move || {
+                let scan = controller_hw::scan_system_controllers_cached(
+                    &cfg_snapshot,
+                    &mut tracker_snapshot,
+                );
+                (scan, tracker_snapshot)
+            })
+            .await
+            .unwrap_or_else(|_| {
+                (
+                    controller_hw::ControllerScanResult::default(),
+                    slot_tracker.clone(),
+                )
+            });
+            slot_tracker = updated_tracker;
+            let ctrls = scan.controllers.clone();
             let mut leds = Vec::with_capacity(ctrls.len());
             for ctrl in &ctrls {
                 if let (Some(target), Some(rgb)) = (&ctrl.led_target, ctrl.current_color_rgb) {
                     leds.push((ctrl.id.clone(), target.clone(), rgb));
                 }
             }
-            (ctrls, leds, tracker_snapshot)
-        })
-        .await
-        .unwrap_or_else(|_| (Vec::new(), Vec::new(), slot_tracker.clone()));
-        slot_tracker = updated_tracker;
+            cached_scan = Some(scan);
+            need_full_scan = false;
+            (ctrls, Some(leds))
+        } else if let Some(mut scan) = cached_scan.take() {
+            let updated_scan = tokio::task::spawn_blocking(move || {
+                controller_hw::refresh_controller_batteries_in_place(
+                    &mut scan.controllers,
+                    &scan.battery_dirs,
+                );
+                scan
+            })
+            .await
+            .unwrap_or_default();
+            let ctrls = updated_scan.controllers.clone();
+            cached_scan = Some(updated_scan);
+            (ctrls, None)
+        } else {
+            (Vec::new(), None)
+        };
 
-        // Only write sysfs LEDs when a controller newly connects or its target color changes.
-        let active_ids: std::collections::HashSet<&str> =
-            next_leds.iter().map(|(id, _, _)| id.as_str()).collect();
-        last_applied_leds.retain(|id, _| active_ids.contains(id.as_str()));
+        // Re-check suspension after the blocking scan so an in-flight scan never writes to
+        // `/sys/class/leds` after Moonlight has started.
+        if suspension.is_active() {
+            last_applied_leds.clear();
+            need_full_scan = true;
+            continue;
+        }
 
-        for (id, target, rgb) in next_leds {
-            if last_applied_leds.get(&id).copied() != Some(rgb) {
-                let res = tokio::task::spawn_blocking(move || {
-                    controller_hw::write_controller_led(&target, rgb)
-                })
+        if manages_leds {
+            if let Some(next_leds) = next_leds {
+                apply_controller_leds_if_needed(
+                    next_leds,
+                    &mut last_applied_leds,
+                    &mut reported_led_error,
+                    user_changed_profile,
+                    &suspension,
+                    &tx,
+                    &ctx,
+                )
                 .await;
-                match res {
-                    Ok(Ok(())) => {
-                        tracing::info!("Applied controller LED color {rgb:?} to {id}");
-                        last_applied_leds.insert(id, rgb);
-                        reported_led_error = false;
-                    }
-                    Ok(Err(err)) => {
-                        tracing::warn!("Could not write controller LED for {id}: {err}");
-                        if !reported_led_error || user_changed_profile {
-                            reported_led_error = true;
-                            let msg = if err.kind() == std::io::ErrorKind::PermissionDenied {
-                                "Controller lightbar permission denied — re-run scripts/install.sh to apply LED udev rules".to_owned()
-                            } else {
-                                format!("Could not change controller lightbar: {err}")
-                            };
-                            send_event(
-                                &tx,
-                                &ctx,
-                                &suspension,
-                                SystemEvent::ControllerLedError(msg),
-                            );
-                        }
-                    }
-                    Err(_) => {}
-                }
             }
+        } else {
+            last_applied_leds.clear();
         }
 
         if last_snapshot.as_ref() != Some(&ctrls) {
@@ -1120,15 +1171,82 @@ async fn run_controller_hw_poller(
             break;
         }
 
+        // If no controllers are connected, park until notified instead of waking on a timer.
+        if connected_gamepads.load(Ordering::Acquire) == 0
+            && last_snapshot.as_ref().is_some_and(Vec::is_empty)
+        {
+            tokio::select! {
+                () = notify.notified() => {
+                    need_full_scan = true;
+                }
+                () = suspension.wait_for_change() => {}
+            }
+            continue;
+        }
+
         let poll_interval = controller_hw_poll_interval(performance_mode.load(Ordering::Acquire));
         tokio::select! {
             () = tokio::time::sleep(poll_interval) => {}
-            () = notify.notified() => {}
+            () = notify.notified() => {
+                need_full_scan = true;
+            }
             () = suspension.wait_for_change() => {}
         }
     }
 }
 
+async fn apply_controller_leds_if_needed(
+    next_leds: Vec<(String, controller_hw::ControllerLedTarget, [u8; 3])>,
+    last_applied_leds: &mut HashMap<String, [u8; 3]>,
+    reported_led_error: &mut bool,
+    user_changed_profile: bool,
+    suspension: &StreamSuspension,
+    tx: &mpsc::Sender<SystemEvent>,
+    ctx: &egui::Context,
+) {
+    // Only write sysfs LEDs when a controller newly connects or its target color changes.
+    let active_ids: std::collections::HashSet<&str> =
+        next_leds.iter().map(|(id, _, _)| id.as_str()).collect();
+    last_applied_leds.retain(|id, _| active_ids.contains(id.as_str()));
+
+    for (id, target, rgb) in next_leds {
+        if suspension.is_active() {
+            last_applied_leds.clear();
+            break;
+        }
+        if last_applied_leds.get(&id).copied() != Some(rgb) {
+            let res = tokio::task::spawn_blocking(move || {
+                controller_hw::write_controller_led(&target, rgb)
+            })
+            .await;
+            match res {
+                Ok(Ok(())) => {
+                    tracing::info!("Applied controller LED color {rgb:?} to {id}");
+                    last_applied_leds.insert(id, rgb);
+                    *reported_led_error = false;
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!("Could not write controller LED for {id}: {err}");
+                    if !*reported_led_error || user_changed_profile {
+                        *reported_led_error = true;
+                        let msg = if err.kind() == std::io::ErrorKind::PermissionDenied {
+                            "Controller lightbar permission denied — re-run scripts/install.sh to apply LED udev rules".to_owned()
+                        } else {
+                            format!("Could not change controller lightbar: {err}")
+                        };
+                        send_event(tx, ctx, suspension, SystemEvent::ControllerLedError(msg));
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "background status poller batches sysfs reads, network diffing, and BT power checks"
+)]
 async fn run_status_poller(
     shutdown: Arc<AtomicBool>,
     notify: Arc<Notify>,
@@ -1159,9 +1277,28 @@ async fn run_status_poller(
             continue;
         }
 
+        // Batch all fast `/sys` reads (network signature, Bluetooth adapter presence, and
+        // laptop battery) into a single `spawn_blocking` call to avoid per-file thread hops.
+        let need_bt_check =
+            !bluetoothctl_unavailable && (force_refresh || poll_tick.is_multiple_of(2));
+        let battery_dir_for_batch = battery_dir.clone();
+        let (sysfs_sig, has_bt_adapter, battery) = tokio::task::spawn_blocking(move || {
+            let sig = read_linux_net_signature_sync();
+            let has_bt = if need_bt_check {
+                has_linux_bluetooth_adapter_sync()
+            } else {
+                false
+            };
+            let bat = battery_dir_for_batch
+                .as_deref()
+                .and_then(power::read_battery_from_dir);
+            (sig, has_bt, bat)
+        })
+        .await
+        .unwrap_or((None, false, None));
+
         // Only query `nmcli` / sysfs when forced (startup / user Wi-Fi action) or when Linux
         // `/sys/class/net/*/{operstate,carrier}` actually changed, avoiding subprocess storms.
-        let sysfs_sig = read_linux_net_signature().await;
         let net_changed = force_refresh || sysfs_sig.is_none() || sysfs_sig != last_net_sysfs_sig;
         if net_changed {
             last_net_sysfs_sig = sysfs_sig;
@@ -1194,8 +1331,8 @@ async fn run_status_poller(
 
         // Check Bluetooth adapter power only on forced refreshes or every 2nd cycle (60s),
         // skipping `bluetoothctl` entirely when unavailable or no HCI adapter exists on Linux.
-        if !bluetoothctl_unavailable && (force_refresh || poll_tick.is_multiple_of(2)) {
-            if has_linux_bluetooth_adapter().await {
+        if need_bt_check {
+            if has_bt_adapter {
                 match bluetooth::is_powered().await {
                     Ok(powered) => cached_bt_powered = Some(powered),
                     Err(SystemError::Unavailable(_)) => {
@@ -1208,11 +1345,6 @@ async fn run_status_poller(
                 cached_bt_powered = None;
             }
         }
-
-        let battery = match battery_dir.as_deref() {
-            Some(dir) => power::read_battery_from_dir_async(dir).await,
-            None => None,
-        };
 
         let snapshot = SystemStatusSnapshot {
             network_label: cached_network_label.clone(),
@@ -1258,29 +1390,18 @@ const fn default_network_label() -> &'static str {
     }
 }
 
-#[cfg_attr(
-    not(target_os = "linux"),
-    expect(
-        clippy::unused_async,
-        reason = "reads /sys/class/net asynchronously via tokio::fs on Linux"
-    )
-)]
-async fn read_linux_net_signature() -> Option<String> {
+fn read_linux_net_signature_sync() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
-        let mut entries = tokio::fs::read_dir("/sys/class/net").await.ok()?;
+        let entries = std::fs::read_dir("/sys/class/net").ok()?;
         let mut pairs = Vec::new();
-        while let Ok(Some(entry)) = entries.next_entry().await {
+        for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name == "lo" {
                 continue;
             }
-            let state = tokio::fs::read_to_string(entry.path().join("operstate"))
-                .await
-                .unwrap_or_default();
-            let carrier = tokio::fs::read_to_string(entry.path().join("carrier"))
-                .await
-                .unwrap_or_default();
+            let state = std::fs::read_to_string(entry.path().join("operstate")).unwrap_or_default();
+            let carrier = std::fs::read_to_string(entry.path().join("carrier")).unwrap_or_default();
             pairs.push((name, format!("{}:{}", state.trim(), carrier.trim())));
         }
         pairs.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1299,20 +1420,13 @@ async fn read_linux_net_signature() -> Option<String> {
     }
 }
 
-#[cfg_attr(
-    not(target_os = "linux"),
-    expect(
-        clippy::unused_async,
-        reason = "reads /sys/class/bluetooth asynchronously via tokio::fs on Linux"
-    )
-)]
-async fn has_linux_bluetooth_adapter() -> bool {
+fn has_linux_bluetooth_adapter_sync() -> bool {
     #[cfg(target_os = "linux")]
     {
-        let Ok(mut entries) = tokio::fs::read_dir("/sys/class/bluetooth").await else {
+        let Ok(entries) = std::fs::read_dir("/sys/class/bluetooth") else {
             return false;
         };
-        while let Ok(Some(entry)) = entries.next_entry().await {
+        for entry in entries.flatten() {
             if entry
                 .file_name()
                 .to_str()
@@ -1327,6 +1441,12 @@ async fn has_linux_bluetooth_adapter() -> bool {
     {
         true
     }
+}
+
+async fn has_linux_bluetooth_adapter() -> bool {
+    tokio::task::spawn_blocking(has_linux_bluetooth_adapter_sync)
+        .await
+        .unwrap_or(false)
 }
 
 fn send_event(
@@ -1465,7 +1585,8 @@ async fn run_bluetooth_manager(
     let mut coord = BluetoothCoordinator::default();
     let mut known_controllers: Vec<String> = Vec::new();
     let mut scan_child = ScanChild::default();
-    let mut drm_detector = display::DrmWakeDetector::default();
+    let mut scan_cache = ScanNonControllerCache::default();
+    let mut passive_no_paired = false;
     let mut last_hunting = false;
     let mut last_pairing_window: Option<Instant> = None;
     let mut startup_wake_pending = true;
@@ -1473,11 +1594,11 @@ async fn run_bluetooth_manager(
     let mut next_drm_poll_at: Option<Instant> = None;
     let mut next_hunt_poll_at: Option<Instant> = None;
 
-    // Seed baseline DRM external output statuses without firing an initial edge.
-    let initial_drm = tokio::task::spawn_blocking(display::read_system_external_drm_statuses)
+    // Discover external DRM connector status paths once and seed baseline states without
+    // firing an initial edge. Reuses preallocated buffers on subsequent polls (zero `read_dir`).
+    let mut drm_probe = tokio::task::spawn_blocking(display::DrmConnectorProbe::discover_system)
         .await
         .unwrap_or_default();
-    let _ = drm_detector.update(initial_drm);
 
     // Initial adapter power check (best-effort; fails silently on non-Linux or no HCI adapter).
     if has_linux_bluetooth_adapter().await
@@ -1549,11 +1670,15 @@ async fn run_bluetooth_manager(
                 let _ = scan_child.ensure_running().await;
             }
         } else {
+            if scan_child.is_alive() {
+                scan_cache.clear();
+            }
             scan_child.stop().await;
         }
 
         let c_now = coord.context();
-        let monitor_drm = c_now.adapter_powered
+        let monitor_drm = !drm_probe.is_empty()
+            && c_now.adapter_powered
             && !c_now.stream_active
             && !c_now.manual_ui_active
             && c_now.connected_gamepads == 0
@@ -1578,7 +1703,11 @@ async fn run_bluetooth_manager(
                 auto_connect: true,
                 auto_pair_scanning: false,
                 ..
-            } => Some(bluetooth::PASSIVE_AUTO_CONNECT_POLL_INTERVAL),
+            } => Some(if passive_no_paired {
+                bluetooth::PASSIVE_NO_PAIRED_POLL_INTERVAL
+            } else {
+                bluetooth::PASSIVE_AUTO_CONNECT_POLL_INTERVAL
+            }),
             BluetoothMode::Idle
             | BluetoothMode::ManualUi { scanning: false }
             | BluetoothMode::BackgroundHunt {
@@ -1619,6 +1748,7 @@ async fn run_bluetooth_manager(
                     &mut coord,
                     &mut known_controllers,
                     &mut scan_child,
+                    &mut scan_cache,
                     &mut last_bt_result,
                     &status_notify,
                     &suspension,
@@ -1629,6 +1759,7 @@ async fn run_bluetooth_manager(
                     startup_wake_pending = false;
                     let _ = coord.trigger_display_wake_window(Instant::now());
                 }
+                passive_no_paired = false;
                 next_hunt_poll_at = None;
             }
             () = suspension.wait_for_change() => {}
@@ -1638,12 +1769,16 @@ async fn run_bluetooth_manager(
                     && tick_now >= due
                 {
                     next_drm_poll_at = Some(tick_now + bluetooth::DRM_WAKE_POLL_INTERVAL);
-                    let statuses = tokio::task::spawn_blocking(
-                        display::read_system_external_drm_statuses,
-                    )
+                    let probe = std::mem::take(&mut drm_probe);
+                    let (returned_probe, woke) = tokio::task::spawn_blocking(move || {
+                        let mut probe = probe;
+                        let woke = probe.poll_wake_edge();
+                        (probe, woke)
+                    })
                     .await
-                    .unwrap_or_default();
-                    if drm_detector.update(statuses) {
+                    .unwrap_or_else(|_| (display::DrmConnectorProbe::default(), false));
+                    drm_probe = returned_probe;
+                    if woke {
                         let _ = coord.trigger_display_wake_window(Instant::now());
                         next_hunt_poll_at = None;
                     }
@@ -1655,7 +1790,7 @@ async fn run_bluetooth_manager(
                     next_hunt_poll_at = None;
                     match coord.mode_at(tick_now) {
                         BluetoothMode::ManualUi { scanning: true } => {
-                            if let Ok(snap) = bluetooth::get_snapshot().await {
+                            if let Ok(snap) = bluetooth::get_snapshot_cached(Some(&mut scan_cache)).await {
                                 let res = ToolResult::Available(snap);
                                 if last_bt_result.should_emit(&res, false) {
                                     send_event(
@@ -1672,14 +1807,16 @@ async fn run_bluetooth_manager(
                             auto_pair_scanning,
                             ..
                         } if auto_connect || auto_pair_scanning => {
-                            run_bt_hunt_step(
+                            let has_paired_controllers = run_bt_hunt_step(
                                 &mut coord,
                                 &known_controllers,
                                 &mut scan_child,
+                                auto_pair_scanning.then_some(&mut scan_cache),
                                 &suspension,
                                 &tx,
                                 &ctx,
                             ).await;
+                            passive_no_paired = !auto_pair_scanning && !has_paired_controllers;
                         }
                         _ => {}
                     }
@@ -1701,6 +1838,7 @@ async fn handle_bt_manager_cmd(
     coord: &mut BluetoothCoordinator,
     known_controllers: &mut Vec<String>,
     scan_child: &mut ScanChild,
+    scan_cache: &mut ScanNonControllerCache,
     last_bt_result: &mut DiffCache<ToolResult<BluetoothSnapshot>>,
     status_notify: &Arc<Notify>,
     suspension: &Arc<StreamSuspension>,
@@ -1739,6 +1877,7 @@ async fn handle_bt_manager_cmd(
         }
         BtManagerCommand::SetPower(on) => {
             if !on {
+                scan_cache.clear();
                 scan_child.stop().await;
             }
             let res = bluetooth::set_power(on)
@@ -1769,6 +1908,7 @@ async fn handle_bt_manager_cmd(
             let mut c = coord.context();
             c.manual_scan_requested = enable;
             coord.update_context(c);
+            scan_cache.clear();
             if !enable {
                 scan_child.stop().await;
                 send_event(
@@ -1783,6 +1923,7 @@ async fn handle_bt_manager_cmd(
             let mut c = coord.context();
             c.manual_scan_requested = false;
             coord.update_context(c);
+            scan_cache.clear();
             scan_child.stop().await;
             coord.clear_manual_ignored(&mac);
             send_event(tx, ctx, suspension, SystemEvent::BluetoothPairingBusy(true));
@@ -1837,20 +1978,39 @@ async fn run_bt_hunt_step(
     coord: &mut BluetoothCoordinator,
     known_controllers: &[String],
     scan_child: &mut ScanChild,
+    scan_cache: Option<&mut ScanNonControllerCache>,
     suspension: &Arc<StreamSuspension>,
     tx: &mpsc::Sender<SystemEvent>,
     ctx: &egui::Context,
-) {
-    let Ok(snap) = bluetooth::get_snapshot().await else {
-        return;
+) -> bool {
+    let snap = if let Some(cache) = scan_cache {
+        let Ok(snap) = bluetooth::get_snapshot_cached(Some(cache)).await else {
+            return true;
+        };
+        snap
+    } else {
+        // Passive auto-connect mode (no active scan): query paired devices only so cached
+        // unpaired BLE/BT devices never trigger per-device `bluetoothctl info` subprocesses.
+        let Ok(snap) = bluetooth::get_paired_snapshot().await else {
+            return true;
+        };
+        snap
     };
     if !snap.powered {
         let mut c = coord.context();
         c.adapter_powered = false;
         coord.update_context(c);
         scan_child.stop().await;
-        return;
+        return false;
     }
+
+    let has_paired_controllers = snap.devices.iter().any(|d| {
+        d.paired
+            && (d.is_controller
+                || known_controllers
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(&d.mac)))
+    });
 
     let now = Instant::now();
     let action = coord.next_hunt_action(now, &snap.devices, known_controllers);
@@ -1915,6 +2075,8 @@ async fn run_bt_hunt_step(
             }
         }
     }
+
+    has_paired_controllers
 }
 
 async fn run_power_manager(
@@ -1926,43 +2088,79 @@ async fn run_power_manager(
     let mut policy = initial_policy;
     let mut inhibitor = InhibitorGuard::default();
     let mut blank_state = ScreenBlankState::default();
-    let mut last_lid_closed = power::read_lid_closed().await.unwrap_or(false);
+
+    // Discover `/proc/acpi/button/lid/*/state` once at startup. On SBCs/desktops without a
+    // lid switch, `lid_state_path` is `None` and the 3 s lid-polling timer is disabled completely.
+    let lid_state_path: Option<PathBuf> =
+        tokio::task::spawn_blocking(power::discover_system_lid_state_path)
+            .await
+            .ok()
+            .flatten();
+    let mut last_lid_closed = if let Some(ref path) = lid_state_path {
+        let p = path.clone();
+        tokio::task::spawn_blocking(move || power::read_lid_closed_from_path(&p))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(false)
+    } else {
+        false
+    };
 
     inhibitor.sync(policy.lid_close).await;
 
     while !shutdown.load(Ordering::Acquire) {
-        let lid_poll = if policy.lid_close == LidCloseAction::Suspend {
-            Duration::from_secs(3)
-        } else {
-            Duration::from_secs(3600)
+        let Some(lid_path) = lid_state_path
+            .as_ref()
+            .filter(|_| policy.lid_close == LidCloseAction::Suspend)
+        else {
+            // No lid hardware or lid-close suspend disabled: park purely on commands (0 wakeups).
+            let Some(cmd) = cmd_rx.recv().await else {
+                break;
+            };
+            if handle_power_cmd(cmd, &mut policy, &mut inhibitor, &mut blank_state).await {
+                break;
+            }
+            continue;
         };
+
+        if suspension.is_active() {
+            // While streaming, do not wake every 3 s; wait for commands or stream resume.
+            tokio::select! {
+                maybe_cmd = cmd_rx.recv() => {
+                    let Some(cmd) = maybe_cmd else { break; };
+                    if handle_power_cmd(cmd, &mut policy, &mut inhibitor, &mut blank_state).await {
+                        break;
+                    }
+                }
+                () = suspension.wait_for_change() => {}
+            }
+            continue;
+        }
 
         tokio::select! {
             maybe_cmd = cmd_rx.recv() => {
                 let Some(cmd) = maybe_cmd else { break; };
-                match cmd {
-                    PowerManagerCommand::UpdatePolicy(next) => {
-                        policy = next;
-                        inhibitor.sync(policy.lid_close).await;
-                    }
-                    PowerManagerCommand::SetScreenBlanked(true) => {
-                        display::blank_screen(&mut blank_state).await;
-                    }
-                    PowerManagerCommand::SetScreenBlanked(false) => {
-                        display::restore_screen(&mut blank_state).await;
-                    }
-                    PowerManagerCommand::Shutdown => break,
+                if handle_power_cmd(cmd, &mut policy, &mut inhibitor, &mut blank_state).await {
+                    break;
                 }
             }
-            () = tokio::time::sleep(lid_poll) => {
-                if policy.lid_close == LidCloseAction::Suspend
-                    && !suspension.is_active()
-                    && let Some(closed) = power::read_lid_closed().await
-                {
-                    if closed && !last_lid_closed {
-                        let _ = power::execute_power_action(PowerAction::Suspend).await;
+            () = suspension.wait_for_change() => {}
+            () = tokio::time::sleep(Duration::from_secs(3)) => {
+                if !suspension.is_active() {
+                    let p = lid_path.clone();
+                    if let Some(closed) = tokio::task::spawn_blocking(move || {
+                        power::read_lid_closed_from_path(&p)
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                    {
+                        if closed && !last_lid_closed {
+                            let _ = power::execute_power_action(PowerAction::Suspend).await;
+                        }
+                        last_lid_closed = closed;
                     }
-                    last_lid_closed = closed;
                 }
             }
         }
@@ -1970,6 +2168,31 @@ async fn run_power_manager(
 
     display::restore_screen(&mut blank_state).await;
     inhibitor.release().await;
+}
+
+/// Processes a single [`PowerManagerCommand`]. Returns `true` if the manager should shut down.
+async fn handle_power_cmd(
+    cmd: PowerManagerCommand,
+    policy: &mut PowerConfig,
+    inhibitor: &mut InhibitorGuard,
+    blank_state: &mut ScreenBlankState,
+) -> bool {
+    match cmd {
+        PowerManagerCommand::UpdatePolicy(next) => {
+            *policy = next;
+            inhibitor.sync(policy.lid_close).await;
+            false
+        }
+        PowerManagerCommand::SetScreenBlanked(true) => {
+            display::blank_screen(blank_state).await;
+            false
+        }
+        PowerManagerCommand::SetScreenBlanked(false) => {
+            display::restore_screen(blank_state).await;
+            false
+        }
+        PowerManagerCommand::Shutdown => true,
+    }
 }
 
 #[cfg(test)]

@@ -21,6 +21,9 @@ pub const HUNT_BT_POLL_INTERVAL: Duration = Duration::from_secs(3);
 /// Polite polling cadence for passive known-controller reconnection when discovery is off.
 pub const PASSIVE_AUTO_CONNECT_POLL_INTERVAL: Duration = Duration::from_secs(15);
 
+/// Backoff polling cadence for passive auto-connect when no paired controllers exist.
+pub const PASSIVE_NO_PAIRED_POLL_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Bounded auto-pair discovery window duration on startup or external display wake (3 minutes).
 pub const DISPLAY_WAKE_PAIR_WINDOW: Duration = Duration::from_secs(180);
 
@@ -31,7 +34,7 @@ pub const PERIODIC_SCAN_ON_DURATION: Duration = Duration::from_secs(10);
 pub const PERIODIC_SCAN_PAUSE_DURATION: Duration = Duration::from_secs(15);
 
 /// Polling cadence for checking `/sys/class/drm/card*-*/status` in `On Display Wake` mode.
-pub const DRM_WAKE_POLL_INTERVAL: Duration = Duration::from_secs(2);
+pub const DRM_WAKE_POLL_INTERVAL: Duration = Duration::from_secs(4);
 
 /// Maximum continuous manual live discovery duration before auto-stopping.
 pub const MAX_LIVE_BT_SCAN_SECS: u64 = 180;
@@ -752,25 +755,137 @@ const fn device_sort_priority(dev: &BluetoothDevice) -> u8 {
     }
 }
 
+/// Session-scoped cache of already-inspected unpaired non-controller Bluetooth devices so
+/// active discovery scans do not re-spawn `bluetoothctl info <MAC>` for nearby BLE/audio
+/// devices on every scan tick.
+#[derive(Debug, Default)]
+pub struct ScanNonControllerCache {
+    entries: HashMap<String, BluetoothDevice>,
+}
+
+impl ScanNonControllerCache {
+    /// Returns the cached non-controller [`BluetoothDevice`] for `mac`, if present.
+    #[must_use]
+    pub fn get(&self, mac: &str) -> Option<&BluetoothDevice> {
+        let key = mac.trim().to_ascii_uppercase();
+        self.entries.get(&key)
+    }
+
+    /// Records `dev` in the cache only if it is an unpaired, disconnected non-controller.
+    ///
+    /// Controllers, paired devices, and connected devices are never cached so their live RSSI,
+    /// connection, and battery state are always queried fresh.
+    pub fn record_if_non_controller(&mut self, dev: &BluetoothDevice) {
+        if dev.is_controller || dev.paired || dev.connected {
+            return;
+        }
+        let key = dev.mac.trim().to_ascii_uppercase();
+        self.entries.insert(key, dev.clone());
+    }
+
+    /// Clears all cached non-controller entries (e.g. when a scan stops or BT powers off).
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Returns the number of cached non-controller MAC addresses.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if no non-controller devices are cached.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 /// Reads Bluetooth adapter power state and controller-prioritized device list via `bluetoothctl`.
 ///
 /// # Errors
 ///
 /// Returns [`SystemError`] if `bluetoothctl` is unavailable or fails.
 pub async fn get_snapshot() -> Result<BluetoothSnapshot, SystemError> {
+    get_snapshot_cached(None).await
+}
+
+/// Reads Bluetooth adapter power state and device list via `bluetoothctl`, optionally reusing
+/// `non_controller_cache` to skip redundant `bluetoothctl info <MAC>` subprocesses for already
+/// inspected unpaired non-controller devices during an active scan session.
+///
+/// # Errors
+///
+/// Returns [`SystemError`] if `bluetoothctl` is unavailable or fails.
+pub async fn get_snapshot_cached(
+    non_controller_cache: Option<&mut ScanNonControllerCache>,
+) -> Result<BluetoothSnapshot, SystemError> {
     let show_out = run_linux_command("bluetoothctl", &["show"]).await?;
     let powered = parse_controller_powered(&show_out);
 
     let devices_out = run_linux_command("bluetoothctl", &["devices"]).await?;
     let raw_devices = parse_device_lines(&devices_out);
 
+    let devices = inspect_raw_devices(raw_devices, non_controller_cache).await;
+    Ok(BluetoothSnapshot { powered, devices })
+}
+
+/// Reads only paired Bluetooth devices via `bluetoothctl devices Paired` (falling back to
+/// [`get_snapshot`] on older `BlueZ` versions that do not support the `Paired` filter).
+///
+/// Used by passive background `auto_connect` mode so cached unpaired BLE beacons never trigger
+/// `bluetoothctl info` subprocesses when no discovery scan is running.
+///
+/// # Errors
+///
+/// Returns [`SystemError`] if `bluetoothctl` is unavailable or fails.
+pub async fn get_paired_snapshot() -> Result<BluetoothSnapshot, SystemError> {
+    let show_out = run_linux_command("bluetoothctl", &["show"]).await?;
+    let powered = parse_controller_powered(&show_out);
+    if !powered {
+        return Ok(BluetoothSnapshot {
+            powered: false,
+            devices: Vec::new(),
+        });
+    }
+
+    let Ok(paired_out) = run_linux_command("bluetoothctl", &["devices", "Paired"]).await else {
+        return get_snapshot().await;
+    };
+    let raw_devices = parse_device_lines(&paired_out);
+    if raw_devices.is_empty() {
+        return Ok(BluetoothSnapshot {
+            powered,
+            devices: Vec::new(),
+        });
+    }
+
+    let devices = inspect_raw_devices(raw_devices, None).await;
+    Ok(BluetoothSnapshot { powered, devices })
+}
+
+async fn inspect_raw_devices(
+    raw_devices: Vec<(String, String)>,
+    mut non_controller_cache: Option<&mut ScanNonControllerCache>,
+) -> Vec<BluetoothDevice> {
     let mut devices = Vec::with_capacity(raw_devices.len());
     let mut in_flight = JoinSet::new();
 
     for (mac, name) in raw_devices {
+        if let Some(cache) = non_controller_cache.as_deref()
+            && !is_strict_auto_pair_controller(&name, None, None)
+            && let Some(cached) = cache.get(&mac)
+        {
+            devices.push(cached.clone());
+            continue;
+        }
+
         if in_flight.len() >= MAX_CONCURRENT_BT_INFO_QUERIES
             && let Some(Ok(dev)) = in_flight.join_next().await
         {
+            if let Some(cache) = non_controller_cache.as_deref_mut() {
+                cache.record_if_non_controller(&dev);
+            }
             devices.push(dev);
         }
         in_flight.spawn(async move {
@@ -795,13 +910,15 @@ pub async fn get_snapshot() -> Result<BluetoothSnapshot, SystemError> {
 
     while let Some(res) = in_flight.join_next().await {
         if let Ok(dev) = res {
+            if let Some(cache) = non_controller_cache.as_deref_mut() {
+                cache.record_if_non_controller(&dev);
+            }
             devices.push(dev);
         }
     }
 
     sort_devices(&mut devices);
-
-    Ok(BluetoothSnapshot { powered, devices })
+    devices
 }
 
 /// Reads only the adapter power state for the lightweight top-bar status poller.
@@ -1516,5 +1633,51 @@ Device 11:22:33:44:55:66
                 periodic_paused: false,
             }
         );
+    }
+
+    #[test]
+    fn scan_non_controller_cache_caches_only_unpaired_non_controllers() {
+        let mut cache = ScanNonControllerCache::default();
+        let tv = BluetoothDevice {
+            mac: "11:22:33:44:55:66".to_owned(),
+            name: "Living Room TV".to_owned(),
+            paired: false,
+            connected: false,
+            rssi: Some(-60),
+            is_controller: false,
+            auto_pair_eligible: false,
+            battery_percent: None,
+        };
+        let paired_audio = BluetoothDevice {
+            mac: "AA:BB:CC:DD:EE:01".to_owned(),
+            name: "Headphones".to_owned(),
+            paired: true,
+            connected: false,
+            rssi: None,
+            is_controller: false,
+            auto_pair_eligible: false,
+            battery_percent: None,
+        };
+        let controller = BluetoothDevice {
+            mac: "AA:BB:CC:DD:EE:02".to_owned(),
+            name: "DualSense Wireless Controller".to_owned(),
+            paired: false,
+            connected: false,
+            rssi: Some(-48),
+            is_controller: true,
+            auto_pair_eligible: true,
+            battery_percent: None,
+        };
+
+        cache.record_if_non_controller(&tv);
+        cache.record_if_non_controller(&paired_audio);
+        cache.record_if_non_controller(&controller);
+
+        assert!(cache.get("11:22:33:44:55:66").is_some());
+        assert!(cache.get("AA:BB:CC:DD:EE:01").is_none());
+        assert!(cache.get("AA:BB:CC:DD:EE:02").is_none());
+
+        cache.clear();
+        assert!(cache.get("11:22:33:44:55:66").is_none());
     }
 }

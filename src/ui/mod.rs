@@ -91,6 +91,7 @@ pub(crate) struct UiStringCache {
     pub(crate) osk_preview_buf: String,
     pub(crate) scratch_buf: String,
     pub(crate) status_icons: status_icons::StatusIcons,
+    pub(crate) topbar_gamepad_rects: Vec<(String, egui::Rect)>,
 }
 
 impl UiStringCache {
@@ -200,7 +201,7 @@ impl LauncherApp {
             Arc::clone(&stream_suspension),
             tester_active,
         );
-        let hw_keys = HardwareKeyListener::spawn(&cc.egui_ctx);
+        let hw_keys = HardwareKeyListener::spawn(runtime_handle, &cc.egui_ctx);
         let cec = CecService::start(
             runtime_handle,
             &cc.egui_ctx,
@@ -426,8 +427,21 @@ impl LauncherApp {
                     {
                         let settings = host.effective_stream_settings(&self.state.config.stream);
                         let display_mode = self.state.active_display_mode();
-                        self.moonlight
-                            .launch_stream(host, app_name, settings, display_mode);
+                        let lightbar_mode = self.state.config.controller.lightbar_mode;
+                        self.moonlight.launch_stream(
+                            host,
+                            app_name,
+                            settings,
+                            display_mode,
+                            lightbar_mode,
+                        );
+                    } else {
+                        self.clear_stale_progress_banner();
+                    }
+                }
+                AppCommand::QuitHostApp { host_id } => {
+                    if let Some(host) = self.find_host(&host_id) {
+                        self.moonlight.quit_host_app(host);
                     } else {
                         self.clear_stale_progress_banner();
                     }
@@ -990,10 +1004,6 @@ impl eframe::App for LauncherApp {
                 }
             }
         }
-
-        // Apply cursor visibility cleanly (`egui` keeps `cursor_icon` sticky across frames, so
-        // explicitly restore `CursorIcon::Default` + embedded RGBA cursor when unhiding).
-        self.apply_cursor_visibility(ctx);
 
         // Compute smooth right-stick menu scroll delta (disabled inside OSK / Controller Tester).
         // Allow up to 100 ms per frame so 30 Hz displays (33.3 ms nominal) scroll at full speed.

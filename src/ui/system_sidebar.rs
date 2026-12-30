@@ -1444,6 +1444,19 @@ pub(crate) fn show_controllers_bt_pane(
     ui.add_space(8.0);
     idx += 1;
 
+    if stepper_row(
+        ui,
+        ctx,
+        idx,
+        "Lightbar Mode",
+        state.config.controller.lightbar_mode.description(),
+        state.config.controller.lightbar_mode.label(),
+    ) {
+        clicked = Some(idx);
+    }
+    ui.add_space(8.0);
+    idx += 1;
+
     let swap_sub = format!("Confirm: {}  •  Back: {}", glyphs.confirm(), glyphs.back());
     if toggle_row(
         ui,
@@ -1740,7 +1753,9 @@ pub(crate) fn show_controller_detail(
                 RowTone::Normal,
             ),
             ControllerDetailItem::LightbarColor => {
-                let sub = if hw.is_some_and(|c| !c.supports_led) {
+                let sub = if !state.config.controller.lightbar_mode.manages_sysfs_leds() {
+                    "Lightbar Mode is Off — switch it in Controllers & Bluetooth to apply"
+                } else if hw.is_some_and(|c| !c.supports_led) {
                     "Remembered color (RGB LED requires DualSense / DualShock)"
                 } else {
                     "Remembered by MAC address; overrides automatic player-slot color"
@@ -2213,7 +2228,7 @@ pub(crate) fn show_system_pane(
                 ctx,
                 idx,
                 "Show Performance Stats",
-                "Show corner diagnostic HUD with FPS, frame time, activity state, gamepads, and RSS",
+                "Show corner diagnostic HUD with FPS, frame time, activity state, gamepads, CPU, and RSS",
                 state.config.show_perf_stats,
             ),
             SystemSettingRow::ResourceMonitor => action_row(

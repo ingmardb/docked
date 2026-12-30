@@ -49,8 +49,8 @@ pub(crate) fn show(ui: &mut egui::Ui, state: &mut AppState, ui_cache: &mut UiStr
 
     let screen_rect = ui.ctx().content_rect();
     let active_glyphs = state.glyphs();
-    let version_tag = ui_cache.version_tag().to_owned();
     let right_stick_scroll_delta = ui_cache.right_stick_scroll_delta;
+    let version_tag = ui_cache.version_tag();
 
     let mut select_category: Option<SettingsCategory> = None;
     let mut clicked_row: Option<usize> = None;
@@ -139,7 +139,7 @@ pub(crate) fn show(ui: &mut egui::Ui, state: &mut AppState, ui_cache: &mut UiStr
                         state,
                         row_ctx,
                         active_glyphs,
-                        &version_tag,
+                        version_tag,
                         right_stick_scroll_delta,
                     );
                     if hit.is_some() {

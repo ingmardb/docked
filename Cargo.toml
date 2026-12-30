@@ -1,6 +1,6 @@
 [package]
 name = "docked"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2024"
 rust-version = "1.95"
 description = "Lightweight, controller-first Linux TV shell and Moonlight streaming launcher"
@@ -31,11 +31,17 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = "thin"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+[profile.release.package.docked]
+opt-level = 2
+
+[profile.release.package.image]
+opt-level = 2
 
 [lints.rust]
 future_incompatible = { level = "warn", priority = -1 }

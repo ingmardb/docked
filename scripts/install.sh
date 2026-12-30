@@ -554,10 +554,10 @@ SUBSYSTEM=="hidraw", KERNELS=="0005:057E:*", GROUP="input", MODE="0660"
 # Allow 'video' group members to access HDMI-CEC adapters (/dev/cec*).
 KERNEL=="cec[0-9]*", GROUP="video", MODE="0660"
 # Allow 'input' group members to set DualSense / DualShock RGB lightbar colors via sysfs.
-ACTION=="add|change", SUBSYSTEM=="leds", KERNELS=="0005:054[cC]:*", RUN+="/bin/sh -c 'chgrp input /sys%p/brightness /sys%p/multi_intensity 2>/dev/null; chmod g+w /sys%p/brightness /sys%p/multi_intensity 2>/dev/null; true'"
-ACTION=="add|change", SUBSYSTEM=="leds", KERNELS=="0003:054[cC]:*", RUN+="/bin/sh -c 'chgrp input /sys%p/brightness /sys%p/multi_intensity 2>/dev/null; chmod g+w /sys%p/brightness /sys%p/multi_intensity 2>/dev/null; true'"
-ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="*rgb:indicator", RUN+="/bin/sh -c 'chgrp input /sys%p/brightness /sys%p/multi_intensity 2>/dev/null; chmod g+w /sys%p/brightness /sys%p/multi_intensity 2>/dev/null; true'"
-ACTION=="add|change", SUBSYSTEM=="leds", ATTRS{idVendor}=="054c", RUN+="/bin/sh -c 'chgrp input /sys%p/brightness /sys%p/multi_intensity 2>/dev/null; chmod g+w /sys%p/brightness /sys%p/multi_intensity 2>/dev/null; true'"
+ACTION=="add", SUBSYSTEM=="leds", KERNELS=="0005:054[cC]:*", RUN+="/bin/sh -c 'chgrp input /sys%p/brightness /sys%p/multi_intensity 2>/dev/null; chmod g+w /sys%p/brightness /sys%p/multi_intensity 2>/dev/null; true'"
+ACTION=="add", SUBSYSTEM=="leds", KERNELS=="0003:054[cC]:*", RUN+="/bin/sh -c 'chgrp input /sys%p/brightness /sys%p/multi_intensity 2>/dev/null; chmod g+w /sys%p/brightness /sys%p/multi_intensity 2>/dev/null; true'"
+ACTION=="add", SUBSYSTEM=="leds", KERNEL=="*rgb:indicator", RUN+="/bin/sh -c 'chgrp input /sys%p/brightness /sys%p/multi_intensity 2>/dev/null; chmod g+w /sys%p/brightness /sys%p/multi_intensity 2>/dev/null; true'"
+ACTION=="add", SUBSYSTEM=="leds", ATTRS{idVendor}=="054c", RUN+="/bin/sh -c 'chgrp input /sys%p/brightness /sys%p/multi_intensity 2>/dev/null; chmod g+w /sys%p/brightness /sys%p/multi_intensity 2>/dev/null; true'"
 EOF
     chown root:root "${CONTROLLER_UDEV_RULE}"
     chmod 0644 "${CONTROLLER_UDEV_RULE}"

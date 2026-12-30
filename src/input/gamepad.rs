@@ -20,8 +20,10 @@ use crate::input::{
 };
 use crate::moonlight::service::StreamSuspension;
 
-const IDLE_POLL_TIMEOUT: Duration = Duration::from_millis(250);
+const CONNECTED_IDLE_POLL_TIMEOUT: Duration = Duration::from_millis(50);
+const NO_GAMEPAD_IDLE_POLL_TIMEOUT: Duration = Duration::from_millis(250);
 const MIN_REPEAT_POLL_TIMEOUT: Duration = Duration::from_millis(16);
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Additional Linux `hid-playstation` SDL2 mappings missing from `gilrs 0.11.2`'s bundled
 /// `gamecontrollerdb.txt` (notably Bluetooth `DualShock` 4 v1/v2 with kernel `version=0x8111`
@@ -215,6 +217,10 @@ fn init_gilrs_and_sync(
     Some(gilrs)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-threaded gilrs event, hotplug, suspension, and repeat loop"
+)]
 fn run_gamepad_loop(
     egui_ctx: &egui::Context,
     tx: &mpsc::Sender<GamepadEvent>,
@@ -226,23 +232,25 @@ fn run_gamepad_loop(
 
     let mut gilrs = init_gilrs_and_sync(&mut state, tx, egui_ctx);
     if gilrs.is_none() {
+        suspension.set_gamepad_released(true);
         return;
     }
+    suspension.set_gamepad_released(false);
+
+    let mut last_reconcile = Instant::now();
 
     while !shutdown.load(Ordering::Acquire) {
         if suspension.is_active() {
             // Drop Gilrs completely so all `/dev/input/event*` fds are closed and zero evdev
             // traffic or force-feedback contention occurs while streaming.
             drop(gilrs.take());
+            suspension.set_gamepad_released(true);
             state.reset_all_inputs(Instant::now());
-            send_event(
-                tx,
-                egui_ctx,
-                GamepadEvent::RightStickScroll {
-                    value: 0.0,
-                    source: None,
-                },
-            );
+            // Reset scroll without waking egui while stream suspension is active.
+            let _ = tx.send(GamepadEvent::RightStickScroll {
+                value: 0.0,
+                source: None,
+            });
 
             suspension.wait_while_active_sync(shutdown);
             if shutdown.load(Ordering::Acquire) {
@@ -250,8 +258,10 @@ fn run_gamepad_loop(
             }
             gilrs = init_gilrs_and_sync(&mut state, tx, egui_ctx);
             if gilrs.is_none() {
+                suspension.set_gamepad_released(true);
                 return;
             }
+            suspension.set_gamepad_released(false);
             continue;
         }
 
@@ -277,17 +287,24 @@ fn run_gamepad_loop(
         };
 
         let now = Instant::now();
+        let base_idle_timeout = if state.connected_order.is_empty() {
+            NO_GAMEPAD_IDLE_POLL_TIMEOUT
+        } else {
+            CONNECTED_IDLE_POLL_TIMEOUT
+        };
         let timeout = if in_tester {
             MIN_REPEAT_POLL_TIMEOUT
         } else {
             state
                 .min_repeat_wait(now)
-                .map_or(IDLE_POLL_TIMEOUT, |remaining| {
-                    remaining.clamp(MIN_REPEAT_POLL_TIMEOUT, IDLE_POLL_TIMEOUT)
+                .map_or(base_idle_timeout, |remaining| {
+                    remaining.clamp(MIN_REPEAT_POLL_TIMEOUT, base_idle_timeout)
                 })
         };
 
+        let mut got_event = false;
         if let Some(event) = active_gilrs.next_event_blocking(Some(timeout)) {
+            got_event = true;
             if suspension.is_active() {
                 continue;
             }
@@ -300,26 +317,35 @@ fn run_gamepad_loop(
             }
         }
 
-        // Reconcile connected gamepad count after polling so late Bluetooth hotplugs update PAD: N immediately.
-        sync_connected_state(active_gilrs, &mut state, tx, egui_ctx);
+        // Reconcile connected gamepad count on actual events or at a slow 1s fallback cadence
+        // so late Bluetooth hotplugs still update PAD: N without per-50ms allocations.
+        if got_event || last_reconcile.elapsed() >= RECONCILE_INTERVAL {
+            last_reconcile = Instant::now();
+            sync_connected_state(active_gilrs, &mut state, tx, egui_ctx);
+        }
 
         if !suspension.is_active() && !in_tester {
             let poll_now = Instant::now();
-            let order_snapshot = state.connected_order.clone();
-            for id in order_snapshot {
-                let is_primary = state.connected_order.first() == Some(&id);
-                if let Some(pad) = state.pads.get_mut(&id)
-                    && let Some(action) = pad.repeater.poll_repeat(poll_now)
-                {
-                    let source = GamepadInputSource {
-                        info: pad.info.clone(),
-                        is_primary,
-                    };
-                    send_event(tx, egui_ctx, GamepadEvent::Action { action, source });
+            if state.min_repeat_wait(poll_now).is_some() {
+                let primary_id = state.connected_order.first().copied();
+                for &id in &state.connected_order {
+                    let is_primary = primary_id == Some(id);
+                    if let Some(pad) = state.pads.get_mut(&id)
+                        && let Some(action) = pad.repeater.poll_repeat(poll_now)
+                    {
+                        let source = GamepadInputSource {
+                            info: pad.info.clone(),
+                            is_primary,
+                        };
+                        send_event(tx, egui_ctx, GamepadEvent::Action { action, source });
+                    }
                 }
             }
         }
     }
+
+    drop(gilrs);
+    suspension.set_gamepad_released(true);
 }
 
 fn handle_gilrs_event(
@@ -770,6 +796,25 @@ fn sync_connected_state(
     tx: &mpsc::Sender<GamepadEvent>,
     egui_ctx: &egui::Context,
 ) {
+    // Zero-allocation fast path: if the exact set of connected GamepadIds is unchanged and
+    // already emitted, skip building temporary Vecs and cloning controller metadata.
+    let mut connected_count = 0_usize;
+    let mut all_known = true;
+    for (id, gp) in gilrs.gamepads() {
+        if gp.is_connected() {
+            connected_count += 1;
+            if !state.pads.contains_key(&id) {
+                all_known = false;
+            }
+        }
+    }
+    if all_known
+        && connected_count == state.connected_order.len()
+        && state.last_count == Some(connected_count)
+    {
+        return;
+    }
+
     let connected_ids: Vec<GamepadId> = gilrs
         .gamepads()
         .filter(|(_, gp)| gp.is_connected())

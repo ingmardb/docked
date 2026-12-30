@@ -1237,7 +1237,7 @@ impl AppState {
     fn controllers_bt_item_count(&self) -> usize {
         let bt_rows = self.bluetooth_section_item_count();
         let hw_rows = self.system_ui.controllers_hw.len();
-        bt_rows + hw_rows + 7 // TestController + ButtonPrompts + HdmiCec + AutoHideCursor + TrackpadClick + SwapConfirmBack + Hotkeys
+        bt_rows + hw_rows + 8 // TestController + ButtonPrompts + HdmiCec + AutoHideCursor + TrackpadClick + LightbarMode + SwapConfirmBack + Hotkeys
     }
 
     pub(super) fn activate_settings_content(&mut self, category: SettingsCategory, index: usize) {
@@ -1735,11 +1735,25 @@ impl AppState {
                 self.pending_commands.push(AppCommand::SaveConfig);
             }
             5 => {
+                self.config.controller.lightbar_mode = if forward {
+                    self.config.controller.lightbar_mode.next()
+                } else {
+                    self.config.controller.lightbar_mode.prev()
+                };
+                self.status_banner = Some(format!(
+                    "Lightbar mode: {}",
+                    self.config.controller.lightbar_mode.label()
+                ));
+                self.pending_commands.push(AppCommand::SaveConfig);
+                self.pending_commands
+                    .push(AppCommand::SyncControllerProfiles);
+            }
+            6 => {
                 self.config.controller.swap_confirm_cancel =
                     !self.config.controller.swap_confirm_cancel;
                 self.pending_commands.push(AppCommand::SaveConfig);
             }
-            6 => {
+            7 => {
                 self.pending_confirm = None;
                 self.remap_profile_id = None;
                 self.remap_from_controller_detail = false;
@@ -1770,7 +1784,7 @@ impl AppState {
             self.activate_bluetooth_item(index, forward);
             return true;
         }
-        if matches!(index.checked_sub(bt_rows + hw_rows), Some(1..=5)) {
+        if matches!(index.checked_sub(bt_rows + hw_rows), Some(1..=6)) {
             self.activate_controllers_bt_row(index, forward);
             return true;
         }

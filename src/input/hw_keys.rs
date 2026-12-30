@@ -1,17 +1,19 @@
-//! Pure-safe-Rust Linux evdev listener for laptop hardware function keys
+//! Pure-safe-Rust Linux `epoll` (`AsyncFd`) evdev listener for laptop hardware function keys
 //! (`KEY_VOLUMEUP`, `KEY_VOLUMEDOWN`, `KEY_MUTE`, `KEY_BRIGHTNESSUP`, `KEY_BRIGHTNESSDOWN`).
 //!
 //! Under minimal Wayland kiosk sessions (`cage`) without a desktop daemon, `winit`/`egui` do
 //! not receive `XF86Audio*` / `XF86MonBrightness*` key variants. Because the kiosk user belongs
-//! to the `input` group, reading matching `/dev/input/event*` devices directly in non-blocking
-//! mode enables native laptop volume and brightness keys with zero `unsafe` code.
+//! to the `input` group, monitoring matching `/dev/input/event*` devices via Tokio's `AsyncFd`
+//! enables native laptop volume and brightness keys with zero `unsafe` code and 0 wakeups/sec
+//! when idle or streaming.
 
+use std::io::ErrorKind;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::thread::JoinHandle;
 
 use eframe::egui;
+use tokio::sync::Notify;
 
 use crate::config::KeyboardKey;
 
@@ -21,43 +23,62 @@ pub const EV_KEY: u16 = 1;
 /// Linux key codes we monitor directly from `/dev/input/event*` (media & brightness hardware keys).
 pub const MONITORED_EVDEV_CODES: [u16; 5] = [113, 114, 115, 224, 225];
 
-/// Background listener for hardware media/brightness function keys.
+/// Classification of a non-blocking evdev `read()` result used to prevent `epoll` spin loops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvdevReadAction {
+    /// Read `n` bytes of raw `input_event` structs.
+    Data(usize),
+    /// Kernel buffer currently empty (`EAGAIN` / `WouldBlock`); wait for next readiness event.
+    WouldBlock,
+    /// Device returned EOF (`Ok(0)`) or a fatal error (`ENODEV`, `EIO`, etc.); drop `AsyncFd` immediately.
+    Disconnect,
+}
+
+/// Classifies a non-blocking evdev `read()` outcome so disconnected devices are immediately
+/// removed from `epoll` instead of spinning at 100% CPU.
+#[must_use]
+pub fn classify_evdev_read_result(res: &std::io::Result<usize>) -> EvdevReadAction {
+    match res {
+        Ok(0) => EvdevReadAction::Disconnect,
+        Ok(n) => EvdevReadAction::Data(*n),
+        Err(err) if err.kind() == ErrorKind::WouldBlock => EvdevReadAction::WouldBlock,
+        Err(_) => EvdevReadAction::Disconnect,
+    }
+}
+
+/// Background event-driven listener for hardware media/brightness function keys.
 pub struct HardwareKeyListener {
     rx: mpsc::Receiver<KeyboardKey>,
     shutdown: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
+    shutdown_notify: Arc<Notify>,
 }
 
 impl HardwareKeyListener {
-    /// Spawns the hardware function-key listener thread on Linux (no-op on other platforms).
+    /// Spawns the event-driven hardware function-key listener on `runtime` on Linux
+    /// (zero-cost no-op on other platforms).
     #[must_use]
-    pub fn spawn(egui_ctx: &egui::Context) -> Self {
+    pub fn spawn(runtime: &tokio::runtime::Handle, egui_ctx: &egui::Context) -> Self {
         let (tx, rx) = mpsc::channel();
         let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_notify = Arc::new(Notify::new());
 
         #[cfg(target_os = "linux")]
-        let handle = {
+        {
             let stop_flag = Arc::clone(&shutdown);
+            let stop_notify = Arc::clone(&shutdown_notify);
             let ctx = egui_ctx.clone();
-            std::thread::Builder::new()
-                .name("hw-keys-listener".to_owned())
-                .spawn(move || run_linux_evdev_loop(&ctx, &tx, &stop_flag))
-                .inspect_err(|err| {
-                    tracing::warn!("Failed to spawn hardware key listener thread: {err}");
-                })
-                .ok()
-        };
+            runtime.spawn(run_linux_evdev_supervisor(ctx, tx, stop_flag, stop_notify));
+        }
 
         #[cfg(not(target_os = "linux"))]
-        let handle = {
-            let _ = (egui_ctx, &tx);
-            None
-        };
+        {
+            let _ = (runtime, egui_ctx, &tx);
+        }
 
         Self {
             rx,
             shutdown,
-            handle,
+            shutdown_notify,
         }
     }
 
@@ -67,12 +88,10 @@ impl HardwareKeyListener {
         self.rx.try_iter()
     }
 
-    /// Signals the background thread to stop and waits for it to exit cleanly.
+    /// Signals the background listener task to stop and close all monitored evdev descriptors.
     pub fn stop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        self.shutdown_notify.notify_waiters();
     }
 }
 
@@ -144,72 +163,77 @@ pub fn decode_evdev_key_event(bytes: &[u8], is_64bit: bool) -> Option<KeyboardKe
 }
 
 #[cfg(target_os = "linux")]
-fn run_linux_evdev_loop(
-    egui_ctx: &egui::Context,
-    tx: &mpsc::Sender<KeyboardKey>,
-    shutdown: &AtomicBool,
-) {
-    use std::fs::{File, OpenOptions};
-    use std::io::{ErrorKind, Read};
+fn discover_evdev_files() -> Vec<std::fs::File> {
+    use std::fs::OpenOptions;
     use std::os::unix::fs::OpenOptionsExt;
-    use std::time::{Duration, Instant};
 
     const O_NONBLOCK: i32 = 0x800;
-    const POLL_SLEEP: Duration = Duration::from_millis(40);
-    const RESCAN_INTERVAL: Duration = Duration::from_secs(15);
-    const IS_64BIT: bool = cfg!(target_pointer_width = "64");
-    const EVENT_SIZE: usize = if IS_64BIT { 24 } else { 16 };
-    const WORD_BITS: usize = if IS_64BIT { 64 } else { 32 };
-
-    let open_devices = || -> Vec<File> {
-        let mut files = Vec::new();
-        let Ok(entries) = std::fs::read_dir("/sys/class/input") else {
-            return files;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if !name_str.starts_with("event") {
-                continue;
-            }
-            let cap_path = entry.path().join("device/capabilities/key");
-            let Ok(bitmap) = std::fs::read_to_string(&cap_path) else {
-                continue;
-            };
-            if !capabilities_has_media_or_brightness_keys(&bitmap, WORD_BITS) {
-                continue;
-            }
-            let dev_path = format!("/dev/input/{name_str}");
-            if let Ok(file) = OpenOptions::new()
-                .read(true)
-                .custom_flags(O_NONBLOCK)
-                .open(&dev_path)
-            {
-                tracing::debug!(device = %dev_path, "Monitoring hardware media/brightness keys");
-                files.push(file);
-            }
-        }
-        files
+    const WORD_BITS: usize = if cfg!(target_pointer_width = "64") {
+        64
+    } else {
+        32
     };
 
-    let mut devices = open_devices();
-    let mut last_scan = Instant::now();
+    let mut files = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/sys/class/input") else {
+        return files;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("event") {
+            continue;
+        }
+        let cap_path = entry.path().join("device/capabilities/key");
+        let Ok(bitmap) = std::fs::read_to_string(&cap_path) else {
+            continue;
+        };
+        if !capabilities_has_media_or_brightness_keys(&bitmap, WORD_BITS) {
+            continue;
+        }
+        let dev_path = format!("/dev/input/{name_str}");
+        if let Ok(file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK)
+            .open(&dev_path)
+        {
+            tracing::debug!(device = %dev_path, "Monitoring hardware media/brightness keys");
+            files.push(file);
+        }
+    }
+    files
+}
+
+#[cfg(target_os = "linux")]
+async fn run_evdev_reader(
+    file: std::fs::File,
+    egui_ctx: egui::Context,
+    tx: mpsc::Sender<KeyboardKey>,
+    shutdown: Arc<AtomicBool>,
+) {
+    use std::io::Read;
+    use tokio::io::unix::AsyncFd;
+
+    const IS_64BIT: bool = cfg!(target_pointer_width = "64");
+    const EVENT_SIZE: usize = if IS_64BIT { 24 } else { 16 };
+
+    let Ok(async_fd) = AsyncFd::new(file) else {
+        return;
+    };
     let mut buf = [0_u8; 24 * 16];
 
     while !shutdown.load(Ordering::Acquire) {
-        if devices.is_empty() && last_scan.elapsed() >= RESCAN_INTERVAL {
-            devices = open_devices();
-            last_scan = Instant::now();
-        }
+        let Ok(mut guard) = async_fd.readable().await else {
+            break;
+        };
 
-        let mut had_disconnected = false;
-        for dev in &mut devices {
-            loop {
-                match dev.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
+        loop {
+            match guard.try_io(|inner| inner.get_ref().read(&mut buf)) {
+                Err(_would_block) => break,
+                Ok(read_res) => match classify_evdev_read_result(&read_res) {
+                    EvdevReadAction::Data(n) => {
                         for chunk in buf[..n].chunks_exact(EVENT_SIZE) {
                             if let Some(key) = decode_evdev_key_event(chunk, IS_64BIT)
                                 && tx.send(key).is_ok()
@@ -218,27 +242,102 @@ fn run_linux_evdev_loop(
                             }
                         }
                     }
-                    Err(err) if err.kind() == ErrorKind::WouldBlock => break,
-                    Err(_) => {
-                        had_disconnected = true;
+                    EvdevReadAction::WouldBlock => {
+                        guard.clear_ready();
                         break;
                     }
-                }
+                    EvdevReadAction::Disconnect => {
+                        // Drop `async_fd` immediately on return so `epoll` deregisters the
+                        // dead descriptor and cannot spin at 100% CPU.
+                        return;
+                    }
+                },
             }
         }
+    }
+}
 
-        if had_disconnected && last_scan.elapsed() >= Duration::from_secs(2) {
-            devices = open_devices();
-            last_scan = Instant::now();
+#[cfg(target_os = "linux")]
+async fn run_linux_evdev_supervisor(
+    egui_ctx: egui::Context,
+    tx: mpsc::Sender<KeyboardKey>,
+    shutdown: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
+) {
+    use std::time::Duration;
+    use tokio::task::JoinSet;
+
+    const EMPTY_RESCAN_INTERVAL: Duration = Duration::from_secs(60);
+    const DISCONNECT_RESCAN_DEBOUNCE: Duration = Duration::from_secs(2);
+
+    let mut tasks: JoinSet<()> = JoinSet::new();
+
+    while !shutdown.load(Ordering::Acquire) {
+        let files = tokio::task::spawn_blocking(discover_evdev_files)
+            .await
+            .unwrap_or_default();
+
+        for file in files {
+            let ctx = egui_ctx.clone();
+            let tx_clone = tx.clone();
+            let stop_flag = Arc::clone(&shutdown);
+            tasks.spawn(run_evdev_reader(file, ctx, tx_clone, stop_flag));
         }
 
-        std::thread::sleep(POLL_SLEEP);
+        tokio::select! {
+            () = shutdown_notify.notified() => {
+                tasks.abort_all();
+                break;
+            }
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {
+                // A monitored evdev device disconnected (hot-unplug or suspend/resume):
+                // abort remaining readers, debounce briefly, and rescan cleanly.
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
+                tokio::select! {
+                    () = shutdown_notify.notified() => break,
+                    () = tokio::time::sleep(DISCONNECT_RESCAN_DEBOUNCE) => {}
+                }
+            }
+            () = tokio::time::sleep(EMPTY_RESCAN_INTERVAL), if tasks.is_empty() => {}
+        }
     }
+
+    tasks.abort_all();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classify_evdev_read_result_disconnects_on_eof_and_fatal_errors() {
+        assert_eq!(
+            classify_evdev_read_result(&Ok(24)),
+            EvdevReadAction::Data(24)
+        );
+        assert_eq!(
+            classify_evdev_read_result(&Ok(0)),
+            EvdevReadAction::Disconnect
+        );
+        assert_eq!(
+            classify_evdev_read_result(&Err(std::io::Error::from(ErrorKind::WouldBlock))),
+            EvdevReadAction::WouldBlock
+        );
+        assert_eq!(
+            classify_evdev_read_result(&Err(std::io::Error::from(ErrorKind::BrokenPipe))),
+            EvdevReadAction::Disconnect
+        );
+        // Linux ENODEV (19) and EIO (5) must immediately drop the AsyncFd.
+        assert_eq!(
+            classify_evdev_read_result(&Err(std::io::Error::from_raw_os_error(19))),
+            EvdevReadAction::Disconnect
+        );
+        assert_eq!(
+            classify_evdev_read_result(&Err(std::io::Error::from_raw_os_error(5))),
+            EvdevReadAction::Disconnect
+        );
+    }
 
     #[test]
     fn capabilities_bitmap_detects_volume_and_brightness_bits() {

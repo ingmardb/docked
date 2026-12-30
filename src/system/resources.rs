@@ -16,8 +16,6 @@ use crate::system::run_linux_command_timeout;
 const DF_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(target_os = "linux")]
 const INITIAL_CPU_DELTA_DELAY: Duration = Duration::from_millis(250);
-#[cfg(target_os = "linux")]
-const DEFAULT_LINUX_PAGE_SIZE: u64 = 4096;
 
 /// Raw aggregate CPU jiffies snapshot parsed from `/proc/stat`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -636,9 +634,8 @@ fn read_linux_cpu_temp_celsius() -> Option<f32> {
 
 #[cfg(target_os = "linux")]
 fn read_linux_self_rss_bytes() -> Option<u64> {
-    let raw = std::fs::read_to_string("/proc/self/statm").ok()?;
-    let rss_pages = raw.split_whitespace().nth(1)?.parse::<u64>().ok()?;
-    Some(rss_pages.saturating_mul(DEFAULT_LINUX_PAGE_SIZE))
+    let raw = std::fs::read_to_string("/proc/self/status").ok()?;
+    crate::ui::perf_overlay::parse_proc_status_vm_rss_bytes(&raw)
 }
 
 fn read_trimmed(path: &Path) -> Option<String> {

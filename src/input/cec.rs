@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::time::Duration;
 
 use eframe::egui;
 use tokio::sync::watch;
@@ -30,6 +31,7 @@ pub struct CecService {
     rx: mpsc::Receiver<CecEvent>,
     enabled_tx: watch::Sender<bool>,
     shutdown: Arc<AtomicBool>,
+    suspension: Arc<StreamSuspension>,
 }
 
 impl CecService {
@@ -51,7 +53,7 @@ impl CecService {
             runtime.spawn(run_linux_cec_manager(
                 enabled_rx,
                 stop_flag,
-                suspension,
+                Arc::clone(&suspension),
                 tx,
                 egui_ctx.clone(),
             ));
@@ -59,7 +61,7 @@ impl CecService {
 
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (runtime, enabled_rx, suspension);
+            let _ = (runtime, enabled_rx);
             let status = if initially_enabled {
                 "Linux only (unavailable on desktop)"
             } else {
@@ -73,6 +75,7 @@ impl CecService {
             rx,
             enabled_tx,
             shutdown,
+            suspension,
         }
     }
 
@@ -91,6 +94,7 @@ impl CecService {
     pub fn stop(&self) {
         self.shutdown.store(true, Ordering::Release);
         let _ = self.enabled_tx.send(false);
+        self.suspension.wake_async_waiters();
     }
 }
 
@@ -188,11 +192,90 @@ pub fn parse_cec_ctl_monitor_line(line: &str) -> Option<CecEvent> {
     map_cec_ui_opcode(ui_cmd)
 }
 
+/// Deduplicates [`CecEvent::StatusChanged`] messages so unchanged status strings never trigger
+/// redundant `egui` repaints.
+#[derive(Debug, Default)]
+#[cfg_attr(
+    all(not(target_os = "linux"), not(test)),
+    expect(
+        dead_code,
+        reason = "used by the Linux cec-client supervisor and cross-platform unit tests"
+    )
+)]
+pub(crate) struct CecStatusDedup {
+    last: Option<String>,
+}
+
+#[cfg_attr(
+    all(not(target_os = "linux"), not(test)),
+    expect(
+        dead_code,
+        reason = "used by the Linux cec-client supervisor and cross-platform unit tests"
+    )
+)]
+impl CecStatusDedup {
+    /// Returns `true` if `next` differs from the previously emitted status, updating the cache.
+    pub(crate) fn should_emit(&mut self, next: &str) -> bool {
+        if self.last.as_deref() == Some(next) {
+            return false;
+        }
+        self.last = Some(next.to_owned());
+        true
+    }
+}
+
+/// Computes the exponential retry backoff for HDMI-CEC adapter detection (`30s -> 2m -> 5m`).
+#[must_use]
+pub const fn cec_retry_backoff(consecutive_failures: u32) -> Duration {
+    match consecutive_failures {
+        0 => Duration::from_secs(30),
+        1 => Duration::from_secs(120),
+        _ => Duration::from_secs(300),
+    }
+}
+
+/// Zero-allocation ASCII case-insensitive substring check.
+#[must_use]
+#[cfg_attr(
+    all(not(target_os = "linux"), not(test)),
+    expect(
+        dead_code,
+        reason = "used by the Linux cec-client stdout parser and cross-platform unit tests"
+    )
+)]
+pub(crate) fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CecBackend {
     CecClient,
     CecCtl,
+}
+
+#[cfg(target_os = "linux")]
+fn emit_status_if_changed(
+    dedup: &mut CecStatusDedup,
+    tx: &mpsc::Sender<CecEvent>,
+    ctx: &egui::Context,
+    suspension: &StreamSuspension,
+    status: &str,
+) {
+    if dedup.should_emit(status)
+        && tx.send(CecEvent::StatusChanged(status.to_owned())).is_ok()
+        && !suspension.is_active()
+    {
+        ctx.request_repaint();
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -203,29 +286,30 @@ async fn run_linux_cec_manager(
     tx: mpsc::Sender<CecEvent>,
     ctx: egui::Context,
 ) {
-    use std::time::Duration;
+    // Cache PATH lookups once off the Tokio reactor thread.
+    let (has_cec_client, has_cec_ctl) =
+        tokio::task::spawn_blocking(|| (command_exists("cec-client"), command_exists("cec-ctl")))
+            .await
+            .unwrap_or((false, false));
 
-    const RETRY_BACKOFF: Duration = Duration::from_secs(30);
+    let mut status_dedup = CecStatusDedup::default();
+    let mut consecutive_failures: u32 = 0;
 
     while !shutdown.load(Ordering::Acquire) {
         let enabled = *enabled_rx.borrow();
         if !enabled {
-            emit_cec_event(&tx, &ctx, CecEvent::StatusChanged("Disabled".to_owned()));
+            consecutive_failures = 0;
+            emit_status_if_changed(&mut status_dedup, &tx, &ctx, &suspension, "Disabled");
             if enabled_rx.changed().await.is_err() {
                 break;
             }
             continue;
         }
 
-        let Some(backend) = detect_linux_cec_backend().await else {
-            let status = if has_cec_device_node().await {
-                "Install cec-utils or v4l-utils"
-            } else {
-                "No CEC adapter detected"
-            };
-            emit_cec_event(&tx, &ctx, CecEvent::StatusChanged(status.to_owned()));
+        // Never probe `/dev` or spawn CEC backends while a Moonlight stream or addon is running.
+        if suspension.is_active() {
             tokio::select! {
-                _ = tokio::time::sleep(RETRY_BACKOFF) => {}
+                () = suspension.wait_until_resumed(&shutdown) => {}
                 res = enabled_rx.changed() => {
                     if res.is_err() {
                         break;
@@ -233,51 +317,95 @@ async fn run_linux_cec_manager(
                 }
             }
             continue;
+        }
+
+        let Some(backend) = detect_linux_cec_backend(has_cec_client, has_cec_ctl).await else {
+            let status = if has_cec_device_node().await {
+                "Install cec-utils or v4l-utils"
+            } else {
+                "No CEC adapter detected"
+            };
+            emit_status_if_changed(&mut status_dedup, &tx, &ctx, &suspension, status);
+            let backoff = cec_retry_backoff(consecutive_failures);
+            consecutive_failures = consecutive_failures.saturating_add(1);
+            tokio::select! {
+                () = tokio::time::sleep(backoff) => {}
+                () = suspension.wait_for_change() => {}
+                res = enabled_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                    consecutive_failures = 0;
+                }
+            }
+            continue;
         };
 
         let run_result = match backend {
             CecBackend::CecClient => {
-                run_cec_client(&mut enabled_rx, &shutdown, &suspension, &tx, &ctx).await
+                run_cec_client(
+                    &mut enabled_rx,
+                    &shutdown,
+                    &suspension,
+                    &mut status_dedup,
+                    &tx,
+                    &ctx,
+                )
+                .await
             }
             CecBackend::CecCtl => {
-                run_cec_ctl(&mut enabled_rx, &shutdown, &suspension, &tx, &ctx).await
+                run_cec_ctl(
+                    &mut enabled_rx,
+                    &shutdown,
+                    &suspension,
+                    &mut status_dedup,
+                    &tx,
+                    &ctx,
+                )
+                .await
             }
         };
 
         if shutdown.load(Ordering::Acquire) || !*enabled_rx.borrow() {
+            consecutive_failures = 0;
             continue;
         }
 
-        if let Err(reason) = run_result {
-            tracing::debug!("HDMI-CEC backend exited: {reason}");
-            emit_cec_event(&tx, &ctx, CecEvent::StatusChanged(reason));
+        match run_result {
+            Ok(saw_traffic) => {
+                if saw_traffic {
+                    consecutive_failures = 0;
+                }
+            }
+            Err(reason) => {
+                tracing::debug!("HDMI-CEC backend exited: {reason}");
+                emit_status_if_changed(&mut status_dedup, &tx, &ctx, &suspension, &reason);
+            }
         }
 
+        let backoff = cec_retry_backoff(consecutive_failures);
+        consecutive_failures = consecutive_failures.saturating_add(1);
         tokio::select! {
-            _ = tokio::time::sleep(RETRY_BACKOFF) => {}
+            () = tokio::time::sleep(backoff) => {}
+            () = suspension.wait_for_change() => {}
             res = enabled_rx.changed() => {
                 if res.is_err() {
                     break;
                 }
+                consecutive_failures = 0;
             }
         }
     }
 }
 
 #[cfg(target_os = "linux")]
-async fn detect_linux_cec_backend() -> Option<CecBackend> {
+async fn detect_linux_cec_backend(has_cec_client: bool, has_cec_ctl: bool) -> Option<CecBackend> {
     let has_cec_node = has_cec_device_node().await;
-    let has_cec_client = command_exists("cec-client");
-    let has_cec_ctl = command_exists("cec-ctl");
-
     if has_cec_client && (has_cec_node || has_usb_cec_tty().await) {
         return Some(CecBackend::CecClient);
     }
     if has_cec_ctl && has_cec_node {
         return Some(CecBackend::CecCtl);
-    }
-    if has_cec_client {
-        return Some(CecBackend::CecClient);
     }
     None
 }
@@ -329,9 +457,10 @@ async fn run_cec_client(
     enabled_rx: &mut watch::Receiver<bool>,
     shutdown: &AtomicBool,
     suspension: &StreamSuspension,
+    status_dedup: &mut CecStatusDedup,
     tx: &mpsc::Sender<CecEvent>,
     ctx: &egui::Context,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::process::Command;
@@ -353,18 +482,15 @@ async fn run_cec_client(
         .ok_or_else(|| "cec-client stdout pipe unavailable".to_owned())?;
     let mut lines = BufReader::new(stdout).lines();
 
-    emit_cec_event(
-        tx,
-        ctx,
-        CecEvent::StatusChanged("Active (cec-client)".to_owned()),
-    );
+    emit_status_if_changed(status_dedup, tx, ctx, suspension, "Active (cec-client)");
 
     let mut saw_no_adapter = false;
+    let mut saw_event = false;
     loop {
         if shutdown.load(Ordering::Acquire) || !*enabled_rx.borrow() {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            return Ok(());
+            return Ok(saw_event);
         }
 
         tokio::select! {
@@ -372,20 +498,21 @@ async fn run_cec_client(
                 if changed.is_err() || !*enabled_rx.borrow() {
                     let _ = child.kill().await;
                     let _ = child.wait().await;
-                    return Ok(());
+                    return Ok(saw_event);
                 }
             }
             line_res = lines.next_line() => {
                 match line_res {
                     Ok(Some(line)) => {
-                        let lower = line.to_ascii_lowercase();
-                        if lower.contains("unable to open")
-                            || lower.contains("no adapters found")
-                            || lower.contains("autodetect failed")
+                        if !line.contains(">>")
+                            && (contains_ascii_ignore_case(&line, "unable to open")
+                                || contains_ascii_ignore_case(&line, "no adapters found")
+                                || contains_ascii_ignore_case(&line, "autodetect failed"))
                         {
                             saw_no_adapter = true;
                         }
                         if let Some(ev) = parse_cec_client_line(&line) {
+                            saw_event = true;
                             forward_cec_input(ev, suspension, tx, ctx);
                         }
                     }
@@ -408,9 +535,10 @@ async fn run_cec_ctl(
     enabled_rx: &mut watch::Receiver<bool>,
     shutdown: &AtomicBool,
     suspension: &StreamSuspension,
+    status_dedup: &mut CecStatusDedup,
     tx: &mpsc::Sender<CecEvent>,
     ctx: &egui::Context,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::process::Command;
@@ -444,17 +572,14 @@ async fn run_cec_ctl(
         .ok_or_else(|| "cec-ctl stdout pipe unavailable".to_owned())?;
     let mut lines = BufReader::new(stdout).lines();
 
-    emit_cec_event(
-        tx,
-        ctx,
-        CecEvent::StatusChanged("Active (cec-ctl)".to_owned()),
-    );
+    emit_status_if_changed(status_dedup, tx, ctx, suspension, "Active (cec-ctl)");
 
+    let mut saw_event = false;
     loop {
         if shutdown.load(Ordering::Acquire) || !*enabled_rx.borrow() {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            return Ok(());
+            return Ok(saw_event);
         }
 
         tokio::select! {
@@ -462,13 +587,14 @@ async fn run_cec_ctl(
                 if changed.is_err() || !*enabled_rx.borrow() {
                     let _ = child.kill().await;
                     let _ = child.wait().await;
-                    return Ok(());
+                    return Ok(saw_event);
                 }
             }
             line_res = lines.next_line() => {
                 match line_res {
                     Ok(Some(line)) => {
                         if let Some(ev) = parse_cec_ctl_monitor_line(&line) {
+                            saw_event = true;
                             forward_cec_input(ev, suspension, tx, ctx);
                         }
                     }
@@ -578,5 +704,28 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn cec_status_dedup_and_retry_backoff_behave_as_expected() {
+        let mut dedup = CecStatusDedup::default();
+        assert!(dedup.should_emit("No CEC adapter detected"));
+        assert!(!dedup.should_emit("No CEC adapter detected"));
+        assert!(dedup.should_emit("Active (cec-client)"));
+        assert!(!dedup.should_emit("Active (cec-client)"));
+
+        assert_eq!(cec_retry_backoff(0), Duration::from_secs(30));
+        assert_eq!(cec_retry_backoff(1), Duration::from_secs(120));
+        assert_eq!(cec_retry_backoff(2), Duration::from_secs(300));
+        assert_eq!(cec_retry_backoff(10), Duration::from_secs(300));
+
+        assert!(contains_ascii_ignore_case(
+            "ERROR: Unable To Open adapter",
+            "unable to open"
+        ));
+        assert!(!contains_ascii_ignore_case(
+            "TRAFFIC: >> 04:44:01",
+            "unable to open"
+        ));
     }
 }

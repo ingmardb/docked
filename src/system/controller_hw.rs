@@ -253,16 +253,27 @@ pub fn scan_controller_hardware(
     scan_controller_hardware_with_slots(power_supply_dir, leds_dir, config, &mut tracker)
 }
 
+/// Result of a full controller hardware scan, including cached sysfs battery directories
+/// so steady-state battery polls avoid re-walking `/sys/class/leds`.
+#[derive(Debug, Default)]
+pub struct ControllerScanResult {
+    /// Connected controller snapshots ordered by stable player slot.
+    pub controllers: Vec<ControllerHwInfo>,
+    /// Cached `/sys/class/power_supply/<entry>` paths keyed by controller `id`.
+    pub battery_dirs: HashMap<String, PathBuf>,
+}
+
 /// Scans `power_supply_dir` and `leds_dir` while preserving existing player slot assignments in
-/// `slot_tracker` so newly connected controllers never reorder Player 1 / Player 2.
+/// `slot_tracker` and returning cached battery sysfs directories for fast steady-state polling.
 #[must_use]
-pub fn scan_controller_hardware_with_slots(
+pub fn scan_controller_hardware_cached(
     power_supply_dir: &Path,
     leds_dir: &Path,
     config: &ControllerConfig,
     slot_tracker: &mut PlayerSlotTracker,
-) -> Vec<ControllerHwInfo> {
+) -> ControllerScanResult {
     let mut by_id: BTreeMap<String, ControllerHwInfo> = BTreeMap::new();
+    let mut battery_dirs: HashMap<String, PathBuf> = HashMap::new();
     let mut hid_key_to_id: HashMap<String, String> = HashMap::new();
     let mut hid_order: HashMap<String, u32> = HashMap::new();
 
@@ -299,6 +310,7 @@ pub fn scan_controller_hardware_with_slots(
                 hid_key_to_id.insert(hid_key, id.clone());
             }
 
+            battery_dirs.insert(id.clone(), path);
             by_id.insert(
                 id.clone(),
                 ControllerHwInfo {
@@ -366,7 +378,69 @@ pub fn scan_controller_hardware_with_slots(
     // 3. Assign stable connection-ordered player slots and resolve target lightbar colors.
     let mut controllers: Vec<ControllerHwInfo> = by_id.into_values().collect();
     slot_tracker.assign_slots(&mut controllers, &hid_order, config);
-    controllers
+    ControllerScanResult {
+        controllers,
+        battery_dirs,
+    }
+}
+
+/// Scans `power_supply_dir` and `leds_dir` while preserving existing player slot assignments in
+/// `slot_tracker` so newly connected controllers never reorder Player 1 / Player 2.
+#[must_use]
+pub fn scan_controller_hardware_with_slots(
+    power_supply_dir: &Path,
+    leds_dir: &Path,
+    config: &ControllerConfig,
+    slot_tracker: &mut PlayerSlotTracker,
+) -> Vec<ControllerHwInfo> {
+    scan_controller_hardware_cached(power_supply_dir, leds_dir, config, slot_tracker).controllers
+}
+
+/// Scans `/sys/class/power_supply` and `/sys/class/leds` on Linux using `slot_tracker`, returning
+/// both controller snapshots and cached battery directories (empty on other platforms).
+#[must_use]
+pub fn scan_system_controllers_cached(
+    config: &ControllerConfig,
+    slot_tracker: &mut PlayerSlotTracker,
+) -> ControllerScanResult {
+    #[cfg(target_os = "linux")]
+    {
+        scan_controller_hardware_cached(
+            Path::new("/sys/class/power_supply"),
+            Path::new("/sys/class/leds"),
+            config,
+            slot_tracker,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (config, slot_tracker);
+        ControllerScanResult::default()
+    }
+}
+
+/// Refreshes battery percentage and charging state in place from cached sysfs battery paths
+/// without re-walking `/sys/class/leds`. Returns `false` if any cached battery directory
+/// disappeared (signaling that the caller should run a full rescan).
+pub fn refresh_controller_batteries_in_place<S: std::hash::BuildHasher>(
+    controllers: &mut [ControllerHwInfo],
+    battery_dirs: &HashMap<String, PathBuf, S>,
+) -> bool {
+    let mut all_valid = true;
+    for ctrl in controllers {
+        let Some(dir) = battery_dirs.get(&ctrl.id) else {
+            continue;
+        };
+        if !dir.exists() {
+            all_valid = false;
+            continue;
+        }
+        let cap_raw = read_trimmed(&dir.join("capacity"));
+        ctrl.battery_percent = cap_raw.parse::<u8>().ok().map(|p| p.min(100));
+        let status = read_trimmed(&dir.join("status"));
+        ctrl.charging = status.eq_ignore_ascii_case("Charging");
+    }
+    all_valid
 }
 
 /// Scans `/sys/class/power_supply` and `/sys/class/leds` on Linux using `slot_tracker` to keep
@@ -567,6 +641,16 @@ struct AncestorDeviceInfo {
 /// canonical HID parent directory key on all Linux kernel versions (`hid-playstation` / `hid-sony`).
 fn collect_ancestor_info(base_path: &Path) -> AncestorDeviceInfo {
     let mut info = AncestorDeviceInfo::default();
+
+    // Canonicalize at most once up front; the resolved sysfs path already contains every parent
+    // HID bus directory component (e.g. `.../0005:054C:0CE6.0001/input/input5/...`).
+    if let Some(hk) = extract_hid_bus_key(base_path) {
+        if hk.contains(":054C:") {
+            info.is_sony_hid = true;
+        }
+        info.hid_key = Some(hk);
+    }
+
     let mut cur = base_path.to_path_buf();
 
     for depth in 0..=4 {
@@ -575,15 +659,14 @@ fn collect_ancestor_info(base_path: &Path) -> AncestorDeviceInfo {
             if !cur.exists() {
                 break;
             }
-        }
-
-        if info.hid_key.is_none()
-            && let Some(hk) = extract_hid_bus_key(&cur)
-        {
-            if hk.to_ascii_uppercase().contains(":054C:") {
-                info.is_sony_hid = true;
+            if info.hid_key.is_none()
+                && let Some(hk) = extract_hid_bus_key_from_path_components(&cur)
+            {
+                if hk.contains(":054C:") {
+                    info.is_sony_hid = true;
+                }
+                info.hid_key = Some(hk);
             }
-            info.hid_key = Some(hk);
         }
 
         let uniq = read_trimmed(&cur.join("uniq"));
@@ -621,7 +704,11 @@ fn collect_ancestor_info(base_path: &Path) -> AncestorDeviceInfo {
 /// a sysfs path or its canonicalized symlink target.
 fn extract_hid_bus_key(path: &Path) -> Option<String> {
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    for comp in resolved.components().rev() {
+    extract_hid_bus_key_from_path_components(&resolved)
+}
+
+fn extract_hid_bus_key_from_path_components(path: &Path) -> Option<String> {
+    for comp in path.components().rev() {
         let s = comp.as_os_str().to_string_lossy();
         if looks_like_hid_bus_id(&s) {
             return Some(s.to_ascii_uppercase());
@@ -694,6 +781,10 @@ struct RgbGroup {
     max_brightness: u8,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "groups multi-color and single-channel RGB sysfs LED entries with cheap pre-filtering"
+)]
 fn discover_controller_leds(leds_dir: &Path) -> Vec<DiscoveredLed> {
     let Ok(entries) = std::fs::read_dir(leds_dir) else {
         return Vec::new();
@@ -745,6 +836,27 @@ fn discover_controller_leds(leds_dir: &Path) -> Vec<DiscoveredLed> {
         // Legacy `hid-sony` separate `:red`, `:green`, `:blue` LEDs on DualShock 4.
         for (suffix, channel) in [(":red", 0), (":green", 1), (":blue", 2)] {
             if let Some(prefix) = lower.strip_suffix(suffix) {
+                // Cheap pre-filter so SBC board status LEDs (e.g. `PWR:red`, `ACT:green`,
+                // `orangepi:green:power`) never trigger ancestor sysfs walks.
+                let name_hint = prefix.contains("054c")
+                    || prefix.contains("sony")
+                    || prefix.contains("dualshock")
+                    || prefix.contains("dualsense")
+                    || prefix.contains("playstation")
+                    || prefix.contains("input")
+                    || prefix.contains("hid");
+                let symlink_hint = !name_hint
+                    && std::fs::read_link(&path).is_ok_and(|target| {
+                        let s = target.to_string_lossy();
+                        s.contains("/hid")
+                            || s.contains("054C")
+                            || s.contains("054c")
+                            || s.contains("/input")
+                    });
+                if !name_hint && !symlink_hint {
+                    continue;
+                }
+
                 let ancestor = collect_ancestor_info(&path);
                 if prefix.contains("054c")
                     || prefix.contains("sony")
