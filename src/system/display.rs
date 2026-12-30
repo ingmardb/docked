@@ -1,4 +1,8 @@
-//! Wayland display mode switching (`wlr-randr`) and laptop backlight control (`brightnessctl`).
+//! Wayland display mode switching (`wlr-randr`), laptop backlight control (`brightnessctl`),
+//! and Linux `DRM` external display hotplug/wake edge detection (`/sys/class/drm/card*-*/status`).
+
+use std::collections::BTreeMap;
+use std::path::Path;
 
 use crate::error::SystemError;
 use crate::system::run_linux_command;
@@ -383,6 +387,109 @@ pub async fn restore_screen(saved: &mut ScreenBlankState) {
     }
 }
 
+/// Connection status reported by Linux `/sys/class/drm/card*-*/status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrmConnectorStatus {
+    /// Display cable / sink is connected (`"connected"`).
+    Connected,
+    /// Display cable / sink is disconnected (`"disconnected"`).
+    Disconnected,
+    /// Connector status is unknown or unreadable.
+    Unknown,
+}
+
+/// Parses a Linux `/sys/class/drm/card*-*/status` file string into [`DrmConnectorStatus`].
+#[must_use]
+pub fn parse_drm_connector_status(raw: &str) -> DrmConnectorStatus {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "connected" => DrmConnectorStatus::Connected,
+        "disconnected" => DrmConnectorStatus::Disconnected,
+        _ => DrmConnectorStatus::Unknown,
+    }
+}
+
+/// Returns `true` if a `/sys/class/drm` entry name represents an external display output
+/// (such as `card0-HDMI-A-1`, `card1-DP-2`, `card0-DVI-D-1`, `card0-VGA-1`) and excludes
+/// built-in laptop panels (`eDP`, `LVDS`, `DSI`) and virtual connectors (`Writeback`).
+#[must_use]
+pub fn is_external_drm_connector(entry_name: &str) -> bool {
+    const INTERNAL_PREFIXES: [&str; 5] = ["edp", "lvds", "dsi", "writeback", "virtual"];
+    let Some(rest) = entry_name.strip_prefix("card") else {
+        return false;
+    };
+    let Some((card_num, connector)) = rest.split_once('-') else {
+        return false;
+    };
+    if card_num.is_empty() || !card_num.bytes().all(|b| b.is_ascii_digit()) || connector.is_empty()
+    {
+        return false;
+    }
+    let lower = connector.to_ascii_lowercase();
+    !INTERNAL_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
+/// Reads external `DRM` connector statuses from `drm_dir` (normally `/sys/class/drm`).
+#[must_use]
+pub fn read_external_drm_statuses_in_dir(drm_dir: &Path) -> BTreeMap<String, DrmConnectorStatus> {
+    let mut statuses = BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir(drm_dir) else {
+        return statuses;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_external_drm_connector(&name) {
+            continue;
+        }
+        let status_path = entry.path().join("status");
+        if let Ok(raw) = std::fs::read_to_string(status_path) {
+            statuses.insert(name, parse_drm_connector_status(&raw));
+        }
+    }
+    statuses
+}
+
+/// Reads external `DRM` connector statuses from `/sys/class/drm` on Linux (empty on other OSes).
+#[must_use]
+pub fn read_system_external_drm_statuses() -> BTreeMap<String, DrmConnectorStatus> {
+    #[cfg(target_os = "linux")]
+    {
+        read_external_drm_statuses_in_dir(Path::new("/sys/class/drm"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        BTreeMap::new()
+    }
+}
+
+/// Detects `disconnected -> connected` external display wake edges across `/sys/class/drm`.
+#[derive(Debug, Default)]
+pub struct DrmWakeDetector {
+    last_statuses: BTreeMap<String, DrmConnectorStatus>,
+    initialized: bool,
+}
+
+impl DrmWakeDetector {
+    /// Updates tracked connector states and returns `true` if any external connector transitioned
+    /// from [`DrmConnectorStatus::Disconnected`] to [`DrmConnectorStatus::Connected`].
+    ///
+    /// The very first call establishes the baseline without firing an edge trigger.
+    pub fn update(&mut self, current: BTreeMap<String, DrmConnectorStatus>) -> bool {
+        if !self.initialized {
+            self.last_statuses = current;
+            self.initialized = true;
+            return false;
+        }
+        let woke = current.iter().any(|(name, &status)| {
+            status == DrmConnectorStatus::Connected
+                && self.last_statuses.get(name) == Some(&DrmConnectorStatus::Disconnected)
+        });
+        self.last_statuses = current;
+        woke
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -473,5 +580,86 @@ mod tests {
         let fixture = "intel_backlight,backlight,128,50%,255\n";
         assert_eq!(parse_brightnessctl_machine(fixture), Some(50));
         assert_eq!(parse_brightnessctl_machine("invalid"), None);
+    }
+
+    #[test]
+    fn is_external_drm_connector_filters_internal_panels_and_non_connectors() {
+        assert!(is_external_drm_connector("card0-HDMI-A-1"));
+        assert!(is_external_drm_connector("card1-DP-2"));
+        assert!(is_external_drm_connector("card0-DVI-D-1"));
+        assert!(is_external_drm_connector("card0-VGA-1"));
+
+        assert!(!is_external_drm_connector("card0-eDP-1"));
+        assert!(!is_external_drm_connector("card0-LVDS-1"));
+        assert!(!is_external_drm_connector("card0-DSI-1"));
+        assert!(!is_external_drm_connector("card0-Writeback-1"));
+        assert!(!is_external_drm_connector("card0"));
+        assert!(!is_external_drm_connector("renderD128"));
+        assert!(!is_external_drm_connector("version"));
+    }
+
+    #[test]
+    fn drm_wake_detector_fires_only_on_disconnected_to_connected_edge() {
+        let mut detector = DrmWakeDetector::default();
+
+        // First call sets baseline without triggering.
+        let initial = BTreeMap::from([(
+            "card0-HDMI-A-1".to_owned(),
+            DrmConnectorStatus::Disconnected,
+        )]);
+        assert!(!detector.update(initial.clone()));
+
+        // Staying disconnected does not trigger.
+        assert!(!detector.update(initial));
+
+        // Disconnected -> Connected fires wake trigger!
+        let connected =
+            BTreeMap::from([("card0-HDMI-A-1".to_owned(), DrmConnectorStatus::Connected)]);
+        assert!(detector.update(connected.clone()));
+
+        // Staying connected does not re-trigger.
+        assert!(!detector.update(connected));
+
+        // Connected -> Disconnected does not trigger.
+        let disconnected = BTreeMap::from([(
+            "card0-HDMI-A-1".to_owned(),
+            DrmConnectorStatus::Disconnected,
+        )]);
+        assert!(!detector.update(disconnected));
+
+        // Unknown -> Connected does not trigger.
+        let unknown = BTreeMap::from([("card0-HDMI-A-1".to_owned(), DrmConnectorStatus::Unknown)]);
+        assert!(!detector.update(unknown));
+        let connected_again =
+            BTreeMap::from([("card0-HDMI-A-1".to_owned(), DrmConnectorStatus::Connected)]);
+        assert!(!detector.update(connected_again));
+    }
+
+    #[test]
+    fn read_external_drm_statuses_in_dir_reads_external_and_skips_edp() {
+        let unique = format!(
+            "docked-drm-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let hdmi = dir.join("card0-HDMI-A-1");
+        let edp = dir.join("card0-eDP-1");
+        std::fs::create_dir_all(&hdmi).unwrap();
+        std::fs::create_dir_all(&edp).unwrap();
+        std::fs::write(hdmi.join("status"), "connected\n").unwrap();
+        std::fs::write(edp.join("status"), "connected\n").unwrap();
+
+        let statuses = read_external_drm_statuses_in_dir(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(
+            statuses.get("card0-HDMI-A-1"),
+            Some(&DrmConnectorStatus::Connected)
+        );
+        assert!(!statuses.contains_key("card0-eDP-1"));
     }
 }

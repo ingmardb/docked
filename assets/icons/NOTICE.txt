@@ -1,0 +1,20 @@
+Third-Party Status Icons Attribution
+====================================
+
+The monochrome 64x64 PNG status icons in this directory were rasterized from
+official open-source SVG icons under permissive licenses:
+
+1. Microsoft Fluent UI System Icons (MIT License)
+   Repository: https://github.com/microsoft/fluentui-system-icons
+   License:    https://github.com/microsoft/fluentui-system-icons/blob/main/LICENSE
+   - bluetooth_on.png        <- fluent:bluetooth-24-filled
+   - bluetooth_scanning.png  <- fluent:bluetooth-searching-24-regular
+   - bluetooth_off.png       <- fluent:bluetooth-disabled-24-regular
+   - wifi.png                <- fluent:wifi-1-24-filled
+   - offline.png             <- fluent:globe-prohibited-24-regular
+   - charging.png            <- fluent:flash-24-filled
+
+2. Lucide Icons (ISC License)
+   Repository: https://github.com/lucide-icons/lucide
+   License:    https://github.com/lucide-icons/lucide/blob/main/LICENSE
+   - ethernet.png            <- lucide:ethernet-port

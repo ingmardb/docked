@@ -12,7 +12,7 @@ use image::ImageReader;
 use image::imageops::FilterType;
 use tokio::sync::Semaphore;
 
-use crate::config::{BindableAction, MAX_GRID_COLUMNS, MIN_GRID_COLUMNS};
+use crate::config::{AutoPairDiscoveryMode, BindableAction, MAX_GRID_COLUMNS, MIN_GRID_COLUMNS};
 use crate::input::ButtonGlyphs;
 use crate::moonlight::service::StreamSuspension;
 use crate::state::navigation::{FocusRegion, LibraryView};
@@ -215,8 +215,25 @@ pub(crate) fn show(
     ui_cache: &mut UiStringCache,
 ) {
     let active_glyphs = state.glyphs();
-    let show_hunting_hint =
-        state.status.connected_gamepads == 0 && state.system_ui.bluetooth_hunting;
+    let bt_status_hint = if state.status.connected_gamepads == 0 {
+        if let Some(rem) = state.bluetooth_pairing_window_remaining(std::time::Instant::now()) {
+            Some((
+                crate::system::bluetooth::format_pairing_window_remaining(rem),
+                theme::ACCENT_FOCUS,
+            ))
+        } else if state.system_ui.bluetooth_hunting
+            && state.config.bluetooth.auto_pair_discovery_mode == AutoPairDiscoveryMode::Periodic
+        {
+            Some((
+                "Auto-pair ready (periodic scan)".to_owned(),
+                theme::TEXT_SECONDARY,
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let is_empty_hosts_hero =
         state.library_view == LibraryView::MoonlightHosts && state.config.hosts.is_empty();
     let focused_tile = match state.focus {
@@ -230,7 +247,9 @@ pub(crate) fn show(
         focused_tile,
         is_empty_hosts_hero,
         active_glyphs,
-        show_hunting_hint,
+        bt_status_hint
+            .as_ref()
+            .map(|(text, color)| (text.as_str(), *color)),
     );
 
     let central_frame = egui::Frame::new()
@@ -891,7 +910,7 @@ fn show_bottom_bar(
     focused_tile: Option<&LibraryTile>,
     is_empty_hosts_hero: bool,
     active_glyphs: ButtonGlyphs<'_>,
-    show_hunting_hint: bool,
+    bt_status_hint: Option<(&str, Color32)>,
 ) {
     let bar_frame = egui::Frame::new()
         .fill(theme::BG_BAR)
@@ -956,15 +975,13 @@ fn show_bottom_bar(
                     }
                 }
 
-                if show_hunting_hint {
+                if let Some((hint_text, hint_color)) = bt_status_hint {
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(
-                                    "Looking for controllers… Hold Create+PS (DualSense) or Pair button to pair here.",
-                                )
-                                .size(theme::FONT_CAPTION)
-                                .color(theme::ACCENT_FOCUS),
+                                RichText::new(hint_text)
+                                    .size(theme::FONT_CAPTION)
+                                    .color(hint_color),
                             )
                             .truncate(),
                         );

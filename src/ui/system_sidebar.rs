@@ -1055,13 +1055,24 @@ fn show_bt_auto_toggles(
     ui.add_space(8.0);
     *idx += 1;
 
-    if toggle_row(
+    let discovery_mode = state.config.bluetooth.auto_pair_discovery_mode;
+    let discovery_sub: Cow<'_, str> =
+        if let Some(rem) = state.bluetooth_pairing_window_remaining(Instant::now()) {
+            Cow::Owned(format!(
+                "{} • {}",
+                crate::system::bluetooth::format_pairing_window_remaining(rem),
+                discovery_mode.description()
+            ))
+        } else {
+            Cow::Borrowed(discovery_mode.description())
+        };
+    if stepper_row(
         ui,
         ctx,
         *idx,
-        "Auto-Pair New Controllers",
-        "Automatically pair nearby gamepads in pairing mode (controllers only)",
-        state.config.bluetooth.auto_pair_controllers,
+        "Auto-Pair Discovery Mode",
+        &discovery_sub,
+        discovery_mode.label(),
     ) {
         *clicked = Some(*idx);
     }
@@ -1182,7 +1193,30 @@ pub(crate) fn show_controller_detail(
             .is_some_and(|m| m.eq_ignore_ascii_case(mac_key))
             || c.id.eq_ignore_ascii_case(mac_key)
     });
-    let fallback_name = hw.map_or("Controller", |c| c.name.as_str());
+    let fallback_name = hw
+        .map(|c| c.name.as_str())
+        .or_else(|| {
+            state
+                .active_gamepad
+                .as_ref()
+                .filter(|gp| {
+                    gp.profile_key
+                        .as_deref()
+                        .is_some_and(|k| k.eq_ignore_ascii_case(mac_key))
+                })
+                .map(|gp| gp.name.as_str())
+        })
+        .or_else(|| {
+            if let ToolResult::Available(snap) = &state.system_ui.bluetooth {
+                snap.devices
+                    .iter()
+                    .find(|d| d.mac.eq_ignore_ascii_case(mac_key))
+                    .map(|d| d.name.as_str())
+            } else {
+                None
+            }
+        })
+        .unwrap_or("Controller");
     let display_name = state
         .config
         .controller

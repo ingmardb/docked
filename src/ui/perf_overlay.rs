@@ -78,6 +78,8 @@ pub struct RepaintGateInput {
     pub remap_deadline: Option<Duration>,
     /// Remaining duration until the next idle power action (screen off or auto-sleep).
     pub idle_power_deadline: Option<Duration>,
+    /// Optional 1 Hz countdown tick while a timed Bluetooth `On Display Wake` window is active.
+    pub pairing_window_tick: Option<Duration>,
     /// `true` when the diagnostic performance stats overlay is enabled.
     pub show_perf_stats: bool,
     /// Seconds remaining until the top-bar clock rolls over to the next minute (`1..=60`).
@@ -142,6 +144,9 @@ pub fn evaluate_repaint_gate(input: RepaintGateInput) -> RepaintDecision {
     }
     if let Some(idle_rem) = input.idle_power_deadline {
         next_wakeup = next_wakeup.min(idle_rem.max(Duration::from_millis(250)));
+    }
+    if let Some(pair_tick) = input.pairing_window_tick {
+        next_wakeup = next_wakeup.min(pair_tick.max(Duration::from_millis(250)));
     }
     if input.show_perf_stats {
         next_wakeup = next_wakeup.min(RSS_SAMPLE_INTERVAL);
@@ -362,6 +367,7 @@ mod tests {
             confirm_pulse_active: false,
             remap_deadline: None,
             idle_power_deadline: None,
+            pairing_window_tick: None,
             show_perf_stats: false,
             secs_until_next_minute: 42,
             display_hz: Some(60),
@@ -436,6 +442,11 @@ mod tests {
         let decision = evaluate_repaint_gate(input);
         assert_eq!(decision.state, ActivityState::Idle);
         assert_eq!(decision.next_wakeup, Some(Duration::from_secs(4)));
+
+        input.pairing_window_tick = Some(Duration::from_secs(1));
+        let decision = evaluate_repaint_gate(input);
+        assert_eq!(decision.state, ActivityState::Idle);
+        assert_eq!(decision.next_wakeup, Some(Duration::from_secs(1)));
     }
 
     #[test]

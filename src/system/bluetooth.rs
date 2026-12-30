@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use tokio::task::JoinSet;
 
+use crate::config::AutoPairDiscoveryMode;
 use crate::error::SystemError;
 use crate::system::run_linux_command;
 
@@ -14,8 +15,23 @@ const MAX_CONCURRENT_BT_INFO_QUERIES: usize = 4;
 /// Polling cadence while manual live Bluetooth discovery is active.
 pub const LIVE_BT_SCAN_POLL_INTERVAL: Duration = Duration::from_millis(1750);
 
-/// Polling cadence while background controller hunting is active.
+/// Polling cadence while background controller auto-pair discovery is actively scanning.
 pub const HUNT_BT_POLL_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Polite polling cadence for passive known-controller reconnection when discovery is off.
+pub const PASSIVE_AUTO_CONNECT_POLL_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Bounded auto-pair discovery window duration on startup or external display wake (3 minutes).
+pub const DISPLAY_WAKE_PAIR_WINDOW: Duration = Duration::from_secs(180);
+
+/// Active scan slice duration in `Periodic (Always Ready)` duty-cycled mode.
+pub const PERIODIC_SCAN_ON_DURATION: Duration = Duration::from_secs(10);
+
+/// Quiet pause slice duration between scans in `Periodic (Always Ready)` duty-cycled mode.
+pub const PERIODIC_SCAN_PAUSE_DURATION: Duration = Duration::from_secs(15);
+
+/// Polling cadence for checking `/sys/class/drm/card*-*/status` in `On Display Wake` mode.
+pub const DRM_WAKE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Maximum continuous manual live discovery duration before auto-stopping.
 pub const MAX_LIVE_BT_SCAN_SECS: u64 = 180;
@@ -121,8 +137,8 @@ pub struct BluetoothContext {
     pub stream_active: bool,
     /// User toggle: automatically reconnect known paired controllers.
     pub auto_connect_enabled: bool,
-    /// User toggle: automatically pair nearby unpaired game controllers.
-    pub auto_pair_enabled: bool,
+    /// Background auto-pair discovery strategy (`OnDisplayWake`, `Periodic`, or `ManualOnly`).
+    pub auto_pair_mode: AutoPairDiscoveryMode,
 }
 
 /// Operating mode computed by [`BluetoothCoordinator`].
@@ -135,12 +151,29 @@ pub enum BluetoothMode {
         /// Whether live discovery is currently running for the UI list.
         scanning: bool,
     },
-    /// Background controller hunting is active (`connected_gamepads == 0`, powered, not in UI, not streaming).
+    /// Background controller management (`connected_gamepads == 0`, powered, not in UI, not streaming).
     BackgroundHunt {
-        /// Reconnect known paired controllers with polite backoff.
+        /// Reconnect known paired controllers with polite backoff (zero scanning).
         auto_connect: bool,
-        /// Discover and auto-pair nearby unpaired game controllers.
-        auto_pair: bool,
+        /// Actively run `bluetoothctl scan on` discovery and auto-pair newly advertising controllers.
+        auto_pair_scanning: bool,
+        /// `true` when `Periodic` mode is currently in its quiet pause slice between scans.
+        periodic_paused: bool,
+    },
+}
+
+/// Duty-cycle phase tracked when [`AutoPairDiscoveryMode::Periodic`] is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeriodicScanPhase {
+    /// Actively scanning via `bluetoothctl scan on` until `until`.
+    Scanning {
+        /// Instant when this active scan slice ends.
+        until: Instant,
+    },
+    /// Quiet pause with `bluetoothctl` stopped until `until`.
+    Paused {
+        /// Instant when the next active scan slice begins.
+        until: Instant,
     },
 }
 
@@ -180,10 +213,12 @@ struct BackoffState {
 }
 
 /// Centralized, deterministic state machine coordinating manual Bluetooth UI scans,
-/// background known-controller reconnection, and safe controller-only auto-pairing.
+/// background known-controller reconnection, and smart event-driven controller auto-pairing.
 #[derive(Debug, Default)]
 pub struct BluetoothCoordinator {
     ctx: BluetoothContext,
+    wake_window_expires_at: Option<Instant>,
+    periodic_phase: Option<PeriodicScanPhase>,
     session_ignored_macs: HashSet<String>,
     reconnect_backoff: HashMap<String, BackoffState>,
     pair_backoff: HashMap<String, BackoffState>,
@@ -191,10 +226,22 @@ pub struct BluetoothCoordinator {
 }
 
 impl BluetoothCoordinator {
-    /// Updates the coordinator's external gating context.
+    /// Updates the coordinator's external gating context, immediately cancelling any active
+    /// timed wake window or periodic duty cycle when gamepads connect, streaming starts,
+    /// Bluetooth powers off, manual Bluetooth UI opens, or the mode changes.
     pub fn update_context(&mut self, ctx: BluetoothContext) {
         if !ctx.adapter_powered || ctx.connected_gamepads > 0 {
             self.reconnect_backoff.clear();
+        }
+        let bg_allowed = ctx.adapter_powered
+            && !ctx.stream_active
+            && !ctx.manual_ui_active
+            && ctx.connected_gamepads == 0;
+        if !bg_allowed || ctx.auto_pair_mode != AutoPairDiscoveryMode::OnDisplayWake {
+            self.wake_window_expires_at = None;
+        }
+        if !bg_allowed || ctx.auto_pair_mode != AutoPairDiscoveryMode::Periodic {
+            self.periodic_phase = None;
         }
         self.ctx = ctx;
     }
@@ -205,10 +252,63 @@ impl BluetoothCoordinator {
         self.ctx
     }
 
-    /// Computes the active [`BluetoothMode`], enforcing strict mutual exclusion between manual UI
-    /// discovery, background hunting, streaming, and connected gamepads.
+    /// Starts or refreshes the bounded 3-minute [`DISPLAY_WAKE_PAIR_WINDOW`] when in
+    /// [`AutoPairDiscoveryMode::OnDisplayWake`] with no connected gamepads, powered adapter,
+    /// no active stream, and manual Bluetooth UI closed.
+    pub fn trigger_display_wake_window(&mut self, now: Instant) -> bool {
+        if !self.ctx.adapter_powered
+            || self.ctx.stream_active
+            || self.ctx.manual_ui_active
+            || self.ctx.connected_gamepads > 0
+            || self.ctx.auto_pair_mode != AutoPairDiscoveryMode::OnDisplayWake
+        {
+            return false;
+        }
+        self.wake_window_expires_at = Some(now + DISPLAY_WAKE_PAIR_WINDOW);
+        true
+    }
+
+    /// Advances timed discovery windows and periodic duty-cycle phases to `now`.
+    pub fn tick(&mut self, now: Instant) {
+        if let Some(exp) = self.wake_window_expires_at
+            && now >= exp
+        {
+            self.wake_window_expires_at = None;
+        }
+
+        let periodic_eligible = self.ctx.adapter_powered
+            && !self.ctx.stream_active
+            && !self.ctx.manual_ui_active
+            && self.ctx.connected_gamepads == 0
+            && self.ctx.auto_pair_mode == AutoPairDiscoveryMode::Periodic;
+
+        if !periodic_eligible {
+            self.periodic_phase = None;
+            return;
+        }
+
+        self.periodic_phase = match self.periodic_phase {
+            None => Some(PeriodicScanPhase::Scanning {
+                until: now + PERIODIC_SCAN_ON_DURATION,
+            }),
+            Some(PeriodicScanPhase::Scanning { until }) if now >= until => {
+                Some(PeriodicScanPhase::Paused {
+                    until: now + PERIODIC_SCAN_PAUSE_DURATION,
+                })
+            }
+            Some(PeriodicScanPhase::Paused { until }) if now >= until => {
+                Some(PeriodicScanPhase::Scanning {
+                    until: now + PERIODIC_SCAN_ON_DURATION,
+                })
+            }
+            other => other,
+        };
+    }
+
+    /// Computes the active [`BluetoothMode`] at `now`, enforcing strict mutual exclusion between
+    /// manual UI discovery, background discovery, streaming, and connected gamepads.
     #[must_use]
-    pub const fn mode(&self) -> BluetoothMode {
+    pub fn mode_at(&self, now: Instant) -> BluetoothMode {
         if !self.ctx.adapter_powered || self.ctx.stream_active {
             return BluetoothMode::Idle;
         }
@@ -217,21 +317,71 @@ impl BluetoothCoordinator {
                 scanning: self.ctx.manual_scan_requested,
             };
         }
-        if self.ctx.connected_gamepads == 0
-            && (self.ctx.auto_connect_enabled || self.ctx.auto_pair_enabled)
-        {
+        if self.ctx.connected_gamepads > 0 {
+            return BluetoothMode::Idle;
+        }
+
+        let (auto_pair_scanning, periodic_paused) = match self.ctx.auto_pair_mode {
+            AutoPairDiscoveryMode::OnDisplayWake => (
+                self.wake_window_expires_at.is_some_and(|exp| now < exp),
+                false,
+            ),
+            AutoPairDiscoveryMode::Periodic => match self.periodic_phase {
+                Some(PeriodicScanPhase::Scanning { until }) if now < until => (true, false),
+                Some(PeriodicScanPhase::Paused { until }) if now < until => (false, true),
+                _ => (false, false),
+            },
+            AutoPairDiscoveryMode::ManualOnly => (false, false),
+        };
+
+        if self.ctx.auto_connect_enabled || auto_pair_scanning || periodic_paused {
             return BluetoothMode::BackgroundHunt {
                 auto_connect: self.ctx.auto_connect_enabled,
-                auto_pair: self.ctx.auto_pair_enabled,
+                auto_pair_scanning,
+                periodic_paused,
             };
         }
         BluetoothMode::Idle
     }
 
-    /// Returns `true` when background controller hunting is currently active.
+    /// Returns the expiration instant of an active timed `On Display Wake` pairing window at `now`.
     #[must_use]
-    pub const fn is_hunting(&self) -> bool {
-        matches!(self.mode(), BluetoothMode::BackgroundHunt { .. })
+    pub fn pairing_window_expires_at(&self, now: Instant) -> Option<Instant> {
+        if self.ctx.auto_pair_mode != AutoPairDiscoveryMode::OnDisplayWake {
+            return None;
+        }
+        if matches!(
+            self.mode_at(now),
+            BluetoothMode::BackgroundHunt {
+                auto_pair_scanning: true,
+                ..
+            }
+        ) {
+            self.wake_window_expires_at.filter(|&exp| now < exp)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the next phase/window transition deadline (`Some(instant)`) if one is scheduled.
+    #[must_use]
+    pub fn next_transition_at(&self, now: Instant) -> Option<Instant> {
+        match self.ctx.auto_pair_mode {
+            AutoPairDiscoveryMode::OnDisplayWake => self.wake_window_expires_at.map(|t| t.max(now)),
+            AutoPairDiscoveryMode::Periodic => match self.periodic_phase {
+                Some(
+                    PeriodicScanPhase::Scanning { until } | PeriodicScanPhase::Paused { until },
+                ) => Some(until.max(now)),
+                None => None,
+            },
+            AutoPairDiscoveryMode::ManualOnly => None,
+        }
+    }
+
+    /// Returns the current [`PeriodicScanPhase`], if any.
+    #[must_use]
+    pub const fn periodic_phase(&self) -> Option<PeriodicScanPhase> {
+        self.periodic_phase
     }
 
     /// Marks `mac` as intentionally disconnected or forgotten by the user for this session so
@@ -260,8 +410,9 @@ impl BluetoothCoordinator {
     ) -> HuntAction {
         let BluetoothMode::BackgroundHunt {
             auto_connect,
-            auto_pair,
-        } = self.mode()
+            auto_pair_scanning: auto_pair,
+            ..
+        } = self.mode_at(now)
         else {
             return HuntAction::None;
         };
@@ -393,6 +544,20 @@ impl BluetoothCoordinator {
                 next_try_at: now + delay,
             },
         );
+    }
+}
+
+/// Formats the remaining duration of a timed `On Display Wake` auto-pair window
+/// (e.g. `"Pairing window active (2m 40s)"` or `"Pairing window active (45s)"`).
+#[must_use]
+pub fn format_pairing_window_remaining(remaining: Duration) -> String {
+    let total_secs = remaining.as_secs();
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    if mins > 0 {
+        format!("Pairing window active ({mins}m {secs:02}s)")
+    } else {
+        format!("Pairing window active ({secs}s)")
     }
 }
 
@@ -906,6 +1071,7 @@ Device 11:22:33:44:55:66
 
     #[test]
     fn coordinator_gates_hunting_on_gamepads_ui_stream_and_adapter() {
+        let t0 = Instant::now();
         let mut coord = BluetoothCoordinator::default();
         let mut ctx = BluetoothContext {
             connected_gamepads: 0,
@@ -914,39 +1080,223 @@ Device 11:22:33:44:55:66
             manual_scan_requested: false,
             stream_active: false,
             auto_connect_enabled: true,
-            auto_pair_enabled: true,
+            auto_pair_mode: AutoPairDiscoveryMode::OnDisplayWake,
         };
         coord.update_context(ctx);
+        // Without a wake trigger, OnDisplayWake does NOT scan 24/7.
         assert_eq!(
-            coord.mode(),
+            coord.mode_at(t0),
             BluetoothMode::BackgroundHunt {
                 auto_connect: true,
-                auto_pair: true,
+                auto_pair_scanning: false,
+                periodic_paused: false,
             }
         );
 
-        // Entering manual Bluetooth UI hands exclusive control to ManualUi.
+        // Triggering display wake opens a 3-minute discovery window.
+        assert!(coord.trigger_display_wake_window(t0));
+        assert_eq!(
+            coord.mode_at(t0 + Duration::from_secs(10)),
+            BluetoothMode::BackgroundHunt {
+                auto_connect: true,
+                auto_pair_scanning: true,
+                periodic_paused: false,
+            }
+        );
+        assert_eq!(
+            coord.pairing_window_expires_at(t0 + Duration::from_secs(10)),
+            Some(t0 + DISPLAY_WAKE_PAIR_WINDOW)
+        );
+
+        // Entering manual Bluetooth UI hands exclusive control to ManualUi and cancels wake window.
         ctx.manual_ui_active = true;
         coord.update_context(ctx);
-        assert_eq!(coord.mode(), BluetoothMode::ManualUi { scanning: false });
+        assert_eq!(
+            coord.mode_at(t0 + Duration::from_secs(11)),
+            BluetoothMode::ManualUi { scanning: false }
+        );
+        assert_eq!(
+            coord.pairing_window_expires_at(t0 + Duration::from_secs(11)),
+            None
+        );
 
         // Leaving UI with connected_gamepads >= 1 stops hunting immediately.
         ctx.manual_ui_active = false;
         ctx.connected_gamepads = 1;
         coord.update_context(ctx);
-        assert_eq!(coord.mode(), BluetoothMode::Idle);
+        assert_eq!(
+            coord.mode_at(t0 + Duration::from_secs(12)),
+            BluetoothMode::Idle
+        );
 
         // Streaming stops hunting even with 0 gamepads.
         ctx.connected_gamepads = 0;
         ctx.stream_active = true;
         coord.update_context(ctx);
-        assert_eq!(coord.mode(), BluetoothMode::Idle);
+        assert_eq!(
+            coord.mode_at(t0 + Duration::from_secs(13)),
+            BluetoothMode::Idle
+        );
 
         // Adapter off stops everything.
         ctx.stream_active = false;
         ctx.adapter_powered = false;
         coord.update_context(ctx);
-        assert_eq!(coord.mode(), BluetoothMode::Idle);
+        assert_eq!(
+            coord.mode_at(t0 + Duration::from_secs(14)),
+            BluetoothMode::Idle
+        );
+    }
+
+    #[test]
+    fn timed_wake_window_expires_cleanly_and_manual_only_never_scans_in_background() {
+        let t0 = Instant::now();
+        let mut coord = BluetoothCoordinator::default();
+        coord.update_context(BluetoothContext {
+            connected_gamepads: 0,
+            adapter_powered: true,
+            manual_ui_active: false,
+            manual_scan_requested: false,
+            stream_active: false,
+            auto_connect_enabled: false,
+            auto_pair_mode: AutoPairDiscoveryMode::OnDisplayWake,
+        });
+
+        assert!(coord.trigger_display_wake_window(t0));
+        assert_eq!(
+            coord.mode_at(t0 + Duration::from_secs(179)),
+            BluetoothMode::BackgroundHunt {
+                auto_connect: false,
+                auto_pair_scanning: true,
+                periodic_paused: false,
+            }
+        );
+
+        // At 180s the window expires cleanly and drops back to Idle.
+        coord.tick(t0 + DISPLAY_WAKE_PAIR_WINDOW);
+        assert_eq!(
+            coord.mode_at(t0 + DISPLAY_WAKE_PAIR_WINDOW),
+            BluetoothMode::Idle
+        );
+        assert_eq!(
+            coord.pairing_window_expires_at(t0 + DISPLAY_WAKE_PAIR_WINDOW),
+            None
+        );
+
+        // ManualOnly ignores wake triggers and never scans in background.
+        coord.update_context(BluetoothContext {
+            connected_gamepads: 0,
+            adapter_powered: true,
+            manual_ui_active: false,
+            manual_scan_requested: false,
+            stream_active: false,
+            auto_connect_enabled: true,
+            auto_pair_mode: AutoPairDiscoveryMode::ManualOnly,
+        });
+        assert!(!coord.trigger_display_wake_window(t0 + Duration::from_secs(200)));
+        assert_eq!(
+            coord.mode_at(t0 + Duration::from_secs(200)),
+            BluetoothMode::BackgroundHunt {
+                auto_connect: true,
+                auto_pair_scanning: false,
+                periodic_paused: false,
+            }
+        );
+    }
+
+    #[test]
+    fn periodic_mode_duty_cycles_and_cancels_on_gamepad_or_manual_ui() {
+        let t0 = Instant::now();
+        let mut coord = BluetoothCoordinator::default();
+        let mut ctx = BluetoothContext {
+            connected_gamepads: 0,
+            adapter_powered: true,
+            manual_ui_active: false,
+            manual_scan_requested: false,
+            stream_active: false,
+            auto_connect_enabled: true,
+            auto_pair_mode: AutoPairDiscoveryMode::Periodic,
+        };
+        coord.update_context(ctx);
+
+        // Starts in Scanning phase for 10s.
+        coord.tick(t0);
+        assert_eq!(
+            coord.periodic_phase(),
+            Some(PeriodicScanPhase::Scanning {
+                until: t0 + PERIODIC_SCAN_ON_DURATION
+            })
+        );
+        assert_eq!(
+            coord.mode_at(t0 + Duration::from_secs(5)),
+            BluetoothMode::BackgroundHunt {
+                auto_connect: true,
+                auto_pair_scanning: true,
+                periodic_paused: false,
+            }
+        );
+
+        // After 10s -> transitions to Paused for 15s.
+        let t1 = t0 + PERIODIC_SCAN_ON_DURATION;
+        coord.tick(t1);
+        assert_eq!(
+            coord.periodic_phase(),
+            Some(PeriodicScanPhase::Paused {
+                until: t1 + PERIODIC_SCAN_PAUSE_DURATION
+            })
+        );
+        assert_eq!(
+            coord.mode_at(t1 + Duration::from_secs(5)),
+            BluetoothMode::BackgroundHunt {
+                auto_connect: true,
+                auto_pair_scanning: false,
+                periodic_paused: true,
+            }
+        );
+
+        // After 15s pause -> transitions back to Scanning for 10s.
+        let t2 = t1 + PERIODIC_SCAN_PAUSE_DURATION;
+        coord.tick(t2);
+        assert_eq!(
+            coord.periodic_phase(),
+            Some(PeriodicScanPhase::Scanning {
+                until: t2 + PERIODIC_SCAN_ON_DURATION
+            })
+        );
+
+        // Connecting a gamepad immediately cancels periodic cycle.
+        ctx.connected_gamepads = 1;
+        coord.update_context(ctx);
+        assert_eq!(coord.periodic_phase(), None);
+        assert_eq!(
+            coord.mode_at(t2 + Duration::from_secs(1)),
+            BluetoothMode::Idle
+        );
+
+        // Re-arming and entering manual BT UI also cancels periodic cycle.
+        ctx.connected_gamepads = 0;
+        coord.update_context(ctx);
+        coord.tick(t2 + Duration::from_secs(2));
+        assert!(coord.periodic_phase().is_some());
+        ctx.manual_ui_active = true;
+        coord.update_context(ctx);
+        assert_eq!(coord.periodic_phase(), None);
+        assert_eq!(
+            coord.mode_at(t2 + Duration::from_secs(3)),
+            BluetoothMode::ManualUi { scanning: false }
+        );
+    }
+
+    #[test]
+    fn format_pairing_window_remaining_formats_minutes_and_seconds() {
+        assert_eq!(
+            format_pairing_window_remaining(Duration::from_secs(160)),
+            "Pairing window active (2m 40s)"
+        );
+        assert_eq!(
+            format_pairing_window_remaining(Duration::from_secs(45)),
+            "Pairing window active (45s)"
+        );
     }
 
     #[test]
@@ -960,8 +1310,9 @@ Device 11:22:33:44:55:66
             manual_scan_requested: false,
             stream_active: false,
             auto_connect_enabled: true,
-            auto_pair_enabled: true,
+            auto_pair_mode: AutoPairDiscoveryMode::OnDisplayWake,
         });
+        assert!(coord.trigger_display_wake_window(t0));
 
         let offline_pad = sample_dev(
             "AA:BB:CC:DD:EE:01",
@@ -1020,6 +1371,7 @@ Device 11:22:33:44:55:66
             true,
             t0 + Duration::from_secs(140),
         );
+        assert!(coord.trigger_display_wake_window(t0 + Duration::from_secs(200)));
         assert_eq!(
             coord.next_hunt_action(
                 t0 + Duration::from_secs(200),

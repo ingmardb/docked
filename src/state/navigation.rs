@@ -6,6 +6,8 @@ use crate::input::Direction;
 /// Interactive quick-access buttons in the top status bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopBarButton {
+    /// Connected gamepad chip at zero-based index `0..gamepad_count`.
+    Gamepad(usize),
     /// Opens the fullscreen Settings view.
     Settings,
     /// Opens the Power category directly.
@@ -13,21 +15,62 @@ pub enum TopBarButton {
 }
 
 impl TopBarButton {
-    /// Moves to the previous top-bar button (wrapping left).
+    /// Moves to the previous top-bar button (wrapping left) across
+    /// `[Gamepad(0)..Gamepad(gamepad_count - 1), Settings, Power]`.
     #[must_use]
-    pub const fn prev(self) -> Self {
+    pub const fn prev(self, gamepad_count: usize) -> Self {
         match self {
-            Self::Settings => Self::Power,
+            Self::Gamepad(0) => Self::Power,
+            Self::Gamepad(idx) => {
+                if gamepad_count == 0 {
+                    Self::Power
+                } else if idx >= gamepad_count {
+                    Self::Gamepad(gamepad_count - 1)
+                } else {
+                    Self::Gamepad(idx - 1)
+                }
+            }
+            Self::Settings => {
+                if gamepad_count > 0 {
+                    Self::Gamepad(gamepad_count - 1)
+                } else {
+                    Self::Power
+                }
+            }
             Self::Power => Self::Settings,
         }
     }
 
-    /// Moves to the next top-bar button (wrapping right).
+    /// Moves to the next top-bar button (wrapping right) across
+    /// `[Gamepad(0)..Gamepad(gamepad_count - 1), Settings, Power]`.
     #[must_use]
-    pub const fn next(self) -> Self {
+    pub const fn next(self, gamepad_count: usize) -> Self {
         match self {
+            Self::Gamepad(idx) => {
+                if idx + 1 < gamepad_count {
+                    Self::Gamepad(idx + 1)
+                } else {
+                    Self::Settings
+                }
+            }
             Self::Settings => Self::Power,
-            Self::Power => Self::Settings,
+            Self::Power => {
+                if gamepad_count > 0 {
+                    Self::Gamepad(0)
+                } else {
+                    Self::Settings
+                }
+            }
+        }
+    }
+
+    /// Clamps a focused top-bar button when the connected gamepad count shrinks.
+    #[must_use]
+    pub const fn clamp(self, gamepad_count: usize) -> Self {
+        match self {
+            Self::Gamepad(_) if gamepad_count == 0 => Self::Settings,
+            Self::Gamepad(idx) if idx >= gamepad_count => Self::Gamepad(gamepad_count - 1),
+            other => other,
         }
     }
 }
@@ -664,5 +707,20 @@ mod tests {
             move_grid_focus(0, 0, 4, Direction::Down),
             GridMoveResult::ExitedTop
         );
+    }
+
+    #[test]
+    fn top_bar_button_cycles_and_clamps_with_zero_one_and_two_gamepads() {
+        assert_eq!(TopBarButton::Settings.next(0), TopBarButton::Power);
+        assert_eq!(TopBarButton::Power.next(0), TopBarButton::Settings);
+        assert_eq!(TopBarButton::Gamepad(0).clamp(0), TopBarButton::Settings);
+
+        assert_eq!(TopBarButton::Gamepad(0).next(2), TopBarButton::Gamepad(1));
+        assert_eq!(TopBarButton::Gamepad(1).next(2), TopBarButton::Settings);
+        assert_eq!(TopBarButton::Settings.next(2), TopBarButton::Power);
+        assert_eq!(TopBarButton::Power.next(2), TopBarButton::Gamepad(0));
+        assert_eq!(TopBarButton::Gamepad(0).prev(2), TopBarButton::Power);
+        assert_eq!(TopBarButton::Settings.prev(2), TopBarButton::Gamepad(1));
+        assert_eq!(TopBarButton::Gamepad(3).clamp(2), TopBarButton::Gamepad(1));
     }
 }

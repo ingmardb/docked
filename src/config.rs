@@ -2404,6 +2404,68 @@ pub struct PowerConfig {
     pub lid_close: LidCloseAction,
 }
 
+/// Strategy governing when background Bluetooth discovery runs to auto-pair new controllers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoPairDiscoveryMode {
+    /// Run a bounded 3-minute discovery window on startup and whenever an external display
+    /// transitions `disconnected -> connected` while no gamepad is connected.
+    #[default]
+    OnDisplayWake,
+    /// Run a supervised duty-cycled scan (10 s on / 15 s pause) while no gamepad is connected.
+    Periodic,
+    /// Never scan in the background; only scan manually inside `Controllers & Bluetooth`.
+    ManualOnly,
+}
+
+impl AutoPairDiscoveryMode {
+    /// Advances to the next discovery mode.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::OnDisplayWake => Self::Periodic,
+            Self::Periodic => Self::ManualOnly,
+            Self::ManualOnly => Self::OnDisplayWake,
+        }
+    }
+
+    /// Moves to the previous discovery mode.
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::OnDisplayWake => Self::ManualOnly,
+            Self::Periodic => Self::OnDisplayWake,
+            Self::ManualOnly => Self::Periodic,
+        }
+    }
+
+    /// Human-readable label shown in `Settings -> Controllers & Bluetooth`.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OnDisplayWake => "On Display Wake",
+            Self::Periodic => "Periodic (Always Ready)",
+            Self::ManualOnly => "Manual Only",
+        }
+    }
+
+    /// Concise helper description shown below the selector in Settings.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::OnDisplayWake => {
+                "3-min discovery window on startup or external display wake when no pad is connected"
+            }
+            Self::Periodic => {
+                "Supervised duty-cycled scan (10s on / 15s pause) while no gamepad is connected"
+            }
+            Self::ManualOnly => {
+                "Never scan in background; already-paired controllers still reconnect passively"
+            }
+        }
+    }
+}
+
 /// Background Bluetooth controller reconnect & auto-pairing settings (`[bluetooth]` in `config.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -2411,9 +2473,12 @@ pub struct BluetoothConfig {
     /// Automatically reconnect known paired controllers when no gamepad is connected.
     #[serde(default = "default_true")]
     pub auto_connect_controllers: bool,
-    /// Automatically discover and pair nearby unpaired game controllers in pairing mode.
+    /// Legacy boolean kept in sync with [`Self::auto_pair_discovery_mode`] (`!= ManualOnly`).
     #[serde(default = "default_true")]
     pub auto_pair_controllers: bool,
+    /// Background auto-pair discovery trigger strategy (default: `OnDisplayWake`).
+    #[serde(default)]
+    pub auto_pair_discovery_mode: AutoPairDiscoveryMode,
     /// Previously paired/connected controller MAC addresses remembered across restarts.
     #[serde(default)]
     pub known_controllers: Vec<String>,
@@ -2424,6 +2489,7 @@ impl Default for BluetoothConfig {
         Self {
             auto_connect_controllers: true,
             auto_pair_controllers: true,
+            auto_pair_discovery_mode: AutoPairDiscoveryMode::default(),
             known_controllers: Vec::new(),
         }
     }
@@ -2959,7 +3025,11 @@ impl AppConfig {
     ///
     /// Returns [`ConfigError::Parse`] if `input` is not valid TOML or contains invalid field types.
     pub fn load_from_str(input: &str) -> Result<Self, ConfigError> {
-        toml::from_str(input).map_err(ConfigError::from)
+        let mut cfg: Self = toml::from_str(input).map_err(ConfigError::from)?;
+        if !input.contains("auto_pair_discovery_mode") && !cfg.bluetooth.auto_pair_controllers {
+            cfg.bluetooth.auto_pair_discovery_mode = AutoPairDiscoveryMode::ManualOnly;
+        }
+        Ok(cfg)
     }
 
     /// Serializes this configuration into a pretty-printed TOML string.
@@ -3280,5 +3350,47 @@ open_settings = "right_trigger"
         assert_eq!(AppConfig::load_from_path(&target).unwrap(), updated);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auto_pair_discovery_mode_round_trips_and_migrates_legacy_false() {
+        assert_eq!(
+            AutoPairDiscoveryMode::OnDisplayWake.next(),
+            AutoPairDiscoveryMode::Periodic
+        );
+        assert_eq!(
+            AutoPairDiscoveryMode::Periodic.next(),
+            AutoPairDiscoveryMode::ManualOnly
+        );
+        assert_eq!(
+            AutoPairDiscoveryMode::ManualOnly.next(),
+            AutoPairDiscoveryMode::OnDisplayWake
+        );
+        assert_eq!(
+            AutoPairDiscoveryMode::OnDisplayWake.prev(),
+            AutoPairDiscoveryMode::ManualOnly
+        );
+
+        let cfg = AppConfig {
+            bluetooth: BluetoothConfig {
+                auto_pair_discovery_mode: AutoPairDiscoveryMode::Periodic,
+                ..BluetoothConfig::default()
+            },
+            ..AppConfig::default()
+        };
+        let toml_str = cfg.to_toml_string().unwrap();
+        let loaded = AppConfig::load_from_str(&toml_str).unwrap();
+        assert_eq!(
+            loaded.bluetooth.auto_pair_discovery_mode,
+            AutoPairDiscoveryMode::Periodic
+        );
+
+        // Legacy config with `auto_pair_controllers = false` migrates cleanly to ManualOnly.
+        let legacy = "[bluetooth]\nauto_pair_controllers = false\n";
+        let migrated = AppConfig::load_from_str(legacy).unwrap();
+        assert_eq!(
+            migrated.bluetooth.auto_pair_discovery_mode,
+            AutoPairDiscoveryMode::ManualOnly
+        );
     }
 }

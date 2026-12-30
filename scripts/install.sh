@@ -19,6 +19,7 @@ SSH_HELPER="/usr/local/libexec/docked-ssh"
 SSH_SUDOERS="/etc/sudoers.d/docked-ssh"
 LOGIND_CONF="/etc/systemd/logind.conf.d/90-docked-power.conf"
 NM_MANAGED_CONF="/etc/NetworkManager/conf.d/90-docked-managed.conf"
+BT_MODPROBE_CONF="/etc/modprobe.d/90-docked-bt.conf"
 
 KIOSK_USER=""
 USER_EXPLICIT=0
@@ -173,17 +174,26 @@ cleanup_legacy_install() {
         /etc/udev/rules.d/90-game-launcher-backlight.rules \
         /etc/udev/rules.d/90-game-launcher-controllers.rules \
         /etc/systemd/logind.conf.d/90-game-launcher-power.conf \
-        /etc/NetworkManager/conf.d/90-game-launcher-managed.conf
+        /etc/NetworkManager/conf.d/90-game-launcher-managed.conf \
+        /etc/modprobe.d/90-game-launcher-bt.conf
 }
 
 uninstall_kiosk() {
     log "Uninstalling Docked kiosk configuration..."
 
+    local had_bt_modprobe=0
+    [[ -f "${BT_MODPROBE_CONF}" ]] && had_bt_modprobe=1
+
     systemctl disable --now cage@tty1.service 2>/dev/null || true
     rm -f "${CAGE_SERVICE}" "${CAGE_PAM}" "${POLKIT_RULE}" "${UDEV_RULE}" \
         "${CONTROLLER_UDEV_RULE}" "${UPDATE_HELPER}" "${UPDATE_SUDOERS}" \
-        "${SSH_HELPER}" "${SSH_SUDOERS}" "${LOGIND_CONF}" "${NM_MANAGED_CONF}" "${BIN_DEST}"
+        "${SSH_HELPER}" "${SSH_SUDOERS}" "${LOGIND_CONF}" "${NM_MANAGED_CONF}" \
+        "${BT_MODPROBE_CONF}" "${BIN_DEST}"
     cleanup_legacy_install
+
+    if [[ "${had_bt_modprobe}" -eq 1 ]] && command -v update-initramfs >/dev/null 2>&1; then
+        update-initramfs -u 2>/dev/null || true
+    fi
 
     systemctl daemon-reload
     udevadm control --reload-rules 2>/dev/null || true
@@ -714,6 +724,25 @@ configure_bluetooth_controllers() {
     if [[ "${before_sig}" != "${after_sig}" ]]; then
         systemctl restart bluetooth.service 2>/dev/null || true
     fi
+
+    # Disable USB Bluetooth autosuspend so internal laptop/Chromebook BT chips do not go to sleep
+    # overnight and ignore incoming controller connections.
+    mkdir -p /etc/modprobe.d
+    local desired_bt_modprobe
+    desired_bt_modprobe="$(printf '# Prevent internal USB Bluetooth chips from autosuspending and ignoring incoming controller connections.\noptions btusb enable_autosuspend=0\n')"
+    if [[ ! -f "${BT_MODPROBE_CONF}" ]] || [[ "$(cat "${BT_MODPROBE_CONF}" 2>/dev/null || true)" != "${desired_bt_modprobe}" ]]; then
+        log "Disabling USB Bluetooth autosuspend (${BT_MODPROBE_CONF})..."
+        printf '%s\n' "${desired_bt_modprobe}" > "${BT_MODPROBE_CONF}"
+        chown root:root "${BT_MODPROBE_CONF}"
+        chmod 0644 "${BT_MODPROBE_CONF}"
+        if command -v update-initramfs >/dev/null 2>&1; then
+            log "Updating initramfs for btusb autosuspend setting..."
+            update-initramfs -u || true
+        fi
+    fi
+    if [[ -w /sys/module/btusb/parameters/enable_autosuspend ]]; then
+        printf 'N\n' > /sys/module/btusb/parameters/enable_autosuspend 2>/dev/null || true
+    fi
 }
 
 configure_self_updater() {
@@ -762,8 +791,8 @@ BASE_URL="https://github.com/\${REPO}/releases/download/\${TAG}"
 TMP_DIR="\$(mktemp -d)"
 
 echo "STAGE:DOWNLOADING"
-curl -fSL --retry 3 -o "\${TMP_DIR}/\${ASSET}" "\${BASE_URL}/\${ASSET}"
-curl -fSL --retry 3 -o "\${TMP_DIR}/SHA256SUMS.txt" "\${BASE_URL}/SHA256SUMS.txt"
+curl -fsSL --retry 3 -o "\${TMP_DIR}/\${ASSET}" "\${BASE_URL}/\${ASSET}"
+curl -fsSL --retry 3 -o "\${TMP_DIR}/SHA256SUMS.txt" "\${BASE_URL}/SHA256SUMS.txt"
 
 echo "STAGE:VERIFYING"
 EXPECTED_LINE="\$(grep -E "[[:space:]]\*?\${ASSET}\$" "\${TMP_DIR}/SHA256SUMS.txt" | head -n 1 || true)"

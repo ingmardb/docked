@@ -123,6 +123,27 @@ pub enum DropdownKind {
     RemapProfile,
     /// Choose target for Network Diagnostics (Internet download/upload or a paired PC).
     NetworkTestTarget,
+    /// Quick actions (`Settings` / `Disconnect`) for a gamepad selected in the top status bar.
+    GamepadActions,
+}
+
+/// Summary of a connected controller displayed as a selectable chip in the top status bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopBarControllerEntry {
+    /// Stable profile key (normalized MAC or hardware ID) used to open `ControllerDetail`.
+    pub profile_key: String,
+    /// Normalized Bluetooth MAC address if known (enables direct `Disconnect`).
+    pub bt_mac: Option<String>,
+    /// Friendly display name honoring saved `ControllerConfig::display_name`.
+    pub display_name: String,
+    /// Zero-based player slot (`0` = P1, `1` = P2, ...).
+    pub player_slot: usize,
+    /// Optional battery percentage (`0..=100`).
+    pub battery_percent: Option<u8>,
+    /// Whether this controller is currently charging.
+    pub charging: bool,
+    /// Optional lightbar accent RGB swatch.
+    pub color_rgb: Option<[u8; 3]>,
 }
 
 /// A single selectable entry inside [`DropdownModalState`].
@@ -649,6 +670,8 @@ pub struct SystemUiState {
     pub bluetooth_scanning: bool,
     /// Whether background controller hunting is actively running (`connected_gamepads == 0`).
     pub bluetooth_hunting: bool,
+    /// Expiration instant of an active timed `On Display Wake` auto-pair discovery window.
+    pub bluetooth_pairing_window_until: Option<Instant>,
     /// Whether Bluetooth pairing/connecting is currently in progress (suppresses idle sleep).
     pub bluetooth_pairing_busy: bool,
     /// Latest `wlr-randr` display outputs.
@@ -698,6 +721,7 @@ impl Default for SystemUiState {
             bluetooth: ToolResult::Unavailable("Not loaded yet".to_owned()),
             bluetooth_scanning: false,
             bluetooth_hunting: false,
+            bluetooth_pairing_window_until: None,
             bluetooth_pairing_busy: false,
             display_outputs: ToolResult::Unavailable("Not loaded yet".to_owned()),
             display_mode_rows: Vec::new(),
@@ -796,6 +820,8 @@ pub struct AppState {
     pub update_modal: Option<UpdateModalState>,
     /// Controller-navigable dropdown picker modal (Display Output / Resolution / Refresh Rate).
     pub dropdown_modal: Option<DropdownModalState>,
+    /// Controller targeted by an open [`DropdownKind::GamepadActions`] modal.
+    pub topbar_gamepad_target: Option<TopBarControllerEntry>,
     /// Latest discovered update newer than the running binary, if any.
     pub available_update: Option<ReleaseInfo>,
     /// Release info for an update that already finished installing and is waiting for restart.
@@ -878,6 +904,7 @@ impl AppState {
             controller_tester: None,
             update_modal: None,
             dropdown_modal: None,
+            topbar_gamepad_target: None,
             available_update: None,
             pending_restart_release: None,
             checking_updates: false,
@@ -1437,7 +1464,10 @@ impl AppState {
                 NavAction::Down if len > 0 => {
                     modal.selected_index = (modal.selected_index + 1).min(len - 1);
                 }
-                NavAction::Back => self.dropdown_modal = None,
+                NavAction::Back => {
+                    self.dropdown_modal = None;
+                    self.topbar_gamepad_target = None;
+                }
                 NavAction::Confirm => {
                     let chosen = modal.selected_index;
                     self.select_dropdown_option(chosen);
@@ -1756,6 +1786,178 @@ impl AppState {
         }
     }
 
+    /// Returns the remaining duration of an active timed `On Display Wake` pairing window,
+    /// or `None` when a controller is connected, manual Bluetooth UI is open, or the window expired.
+    #[must_use]
+    pub fn bluetooth_pairing_window_remaining(&self, now: Instant) -> Option<Duration> {
+        if self.status.connected_gamepads > 0 || self.is_bluetooth_manual_ui_active() {
+            return None;
+        }
+        let until = self.system_ui.bluetooth_pairing_window_until?;
+        until.checked_duration_since(now).filter(|d| !d.is_zero())
+    }
+
+    /// Returns the ordered list of connected controllers to display as selectable chips in the
+    /// home screen top status bar.
+    #[must_use]
+    pub fn top_bar_controllers(&self) -> Vec<TopBarControllerEntry> {
+        let mut entries: Vec<TopBarControllerEntry> = Vec::new();
+        let mut seen_keys: Vec<String> = Vec::new();
+
+        for hw in &self.system_ui.controllers_hw {
+            let profile_key = hw.mac.clone().unwrap_or_else(|| hw.id.clone());
+            let norm = profile_key.trim().to_ascii_uppercase();
+            if norm.is_empty() || seen_keys.contains(&norm) {
+                continue;
+            }
+            seen_keys.push(norm);
+            let display_name = self
+                .config
+                .controller
+                .display_name(Some(&profile_key), &hw.name)
+                .to_owned();
+            let bt_mac = hw
+                .mac
+                .clone()
+                .or_else(|| self.find_connected_bt_mac_for_controller(&profile_key, &hw.name));
+            entries.push(TopBarControllerEntry {
+                profile_key,
+                bt_mac,
+                display_name,
+                player_slot: hw.player_slot,
+                battery_percent: hw.battery_percent,
+                charging: hw.charging,
+                color_rgb: hw.current_color_rgb,
+            });
+        }
+
+        if let ToolResult::Available(snap) = &self.system_ui.bluetooth {
+            for dev in snap
+                .devices
+                .iter()
+                .filter(|d| d.connected && d.is_controller)
+            {
+                let norm = dev.mac.trim().to_ascii_uppercase();
+                if norm.is_empty() || seen_keys.contains(&norm) {
+                    continue;
+                }
+                seen_keys.push(norm);
+                let slot = entries.len();
+                let display_name = self
+                    .config
+                    .controller
+                    .display_name(Some(&dev.mac), &dev.name)
+                    .to_owned();
+                entries.push(TopBarControllerEntry {
+                    profile_key: dev.mac.clone(),
+                    bt_mac: Some(dev.mac.clone()),
+                    display_name,
+                    player_slot: slot,
+                    battery_percent: dev.battery_percent,
+                    charging: false,
+                    color_rgb: None,
+                });
+            }
+        }
+
+        if entries.is_empty() && self.status.connected_gamepads > 0 {
+            let (profile_key, raw_name) = self.active_gamepad.as_ref().map_or_else(
+                || ("gamepad-1".to_owned(), "Controller".to_owned()),
+                |gp| {
+                    (
+                        gp.profile_key
+                            .clone()
+                            .unwrap_or_else(|| "gamepad-1".to_owned()),
+                        gp.name.clone(),
+                    )
+                },
+            );
+            let bt_mac = crate::system::controller_hw::normalize_mac(&profile_key)
+                .or_else(|| self.find_connected_bt_mac_for_controller(&profile_key, &raw_name));
+            let display_name = self
+                .config
+                .controller
+                .display_name(Some(&profile_key), &raw_name)
+                .to_owned();
+            entries.push(TopBarControllerEntry {
+                profile_key,
+                bt_mac,
+                display_name,
+                player_slot: 0,
+                battery_percent: None,
+                charging: false,
+                color_rgb: None,
+            });
+        }
+
+        entries
+    }
+
+    fn find_connected_bt_mac_for_controller(
+        &self,
+        profile_key: &str,
+        name: &str,
+    ) -> Option<String> {
+        let ToolResult::Available(snap) = &self.system_ui.bluetooth else {
+            return None;
+        };
+        if let Some(dev) = snap
+            .devices
+            .iter()
+            .find(|d| d.connected && d.mac.eq_ignore_ascii_case(profile_key))
+        {
+            return Some(dev.mac.clone());
+        }
+        let lower = name.to_ascii_lowercase();
+        snap.devices
+            .iter()
+            .find(|d| {
+                d.connected
+                    && d.is_controller
+                    && (d.name.eq_ignore_ascii_case(name)
+                        || d.name.to_ascii_lowercase().contains(&lower)
+                        || lower.contains(&d.name.to_ascii_lowercase()))
+            })
+            .map(|d| d.mac.clone())
+    }
+
+    /// Opens the quick-action menu (`Settings` / `Disconnect`) for the top-bar gamepad at `index`.
+    pub fn open_topbar_gamepad_menu(&mut self, index: usize) {
+        let controllers = self.top_bar_controllers();
+        let Some(entry) = controllers.get(index).cloned() else {
+            return;
+        };
+        self.pending_confirm = None;
+        let disconnect_sub = if entry.bt_mac.is_some() {
+            "Disconnect this Bluetooth controller".to_owned()
+        } else {
+            "Bluetooth disconnect unavailable (wired controller)".to_owned()
+        };
+        let title = format!("{} (P{})", entry.display_name, entry.player_slot + 1);
+        self.topbar_gamepad_target = Some(entry);
+        self.dropdown_modal = Some(DropdownModalState {
+            kind: DropdownKind::GamepadActions,
+            title,
+            options: vec![
+                DropdownOption {
+                    label: "Settings".to_owned(),
+                    subtitle: Some(
+                        "Open controller name, lightbar color & button mappings".to_owned(),
+                    ),
+                    value: "settings".to_owned(),
+                    active: false,
+                },
+                DropdownOption {
+                    label: "Disconnect".to_owned(),
+                    subtitle: Some(disconnect_sub),
+                    value: "disconnect".to_owned(),
+                    active: false,
+                },
+            ],
+            selected_index: 0,
+        });
+    }
+
     /// Clamps Settings, Addons, and Library focus after async list updates or modal dismissals
     /// so focus never lands on an invalid or out-of-bounds item.
     pub fn clamp_settings_and_addons_focus(&mut self) {
@@ -1821,8 +2023,13 @@ impl AppState {
                     };
                 }
             }
-            FocusRegion::TopBar(_)
-            | FocusRegion::Settings {
+            FocusRegion::TopBar(btn) => {
+                let clamped = btn.clamp(self.top_bar_controllers().len());
+                if clamped != btn {
+                    self.focus = FocusRegion::TopBar(clamped);
+                }
+            }
+            FocusRegion::Settings {
                 pane: SettingsPane::Categories,
                 ..
             } => {}
@@ -2816,17 +3023,19 @@ impl AppState {
     }
 
     fn handle_top_bar_action(&mut self, button: TopBarButton, action: NavAction) {
+        let gp_count = self.top_bar_controllers().len();
         match action {
             NavAction::Left => {
-                self.focus = FocusRegion::TopBar(button.prev());
+                self.focus = FocusRegion::TopBar(button.prev(gp_count));
             }
             NavAction::Right => {
-                self.focus = FocusRegion::TopBar(button.next());
+                self.focus = FocusRegion::TopBar(button.next(gp_count));
             }
             NavAction::Down | NavAction::Back => {
                 self.return_to_library();
             }
             NavAction::Confirm => match button {
+                TopBarButton::Gamepad(idx) => self.open_topbar_gamepad_menu(idx),
                 TopBarButton::Settings => self
                     .open_settings_category(SettingsCategory::Streaming, SettingsPane::Categories),
                 TopBarButton::Power => self.open_power_menu(),
@@ -2854,7 +3063,10 @@ impl AppState {
                 GridMoveResult::ExitedTop => {
                     self.last_library_index = index;
                     let col = index % cols;
-                    let top_btn = if cols >= 2 && col + 1 == cols {
+                    let gp_count = self.top_bar_controllers().len();
+                    let top_btn = if col == 0 && gp_count > 0 {
+                        TopBarButton::Gamepad(0)
+                    } else if cols >= 2 && col + 1 == cols {
                         TopBarButton::Power
                     } else {
                         TopBarButton::Settings

@@ -3,9 +3,9 @@
 use std::time::{Duration, Instant};
 
 use crate::config::{
-    BindableAction, ControllerButton, DEFAULT_MOONLIGHT_BIN, HotkeyAction, HotkeyBinding,
-    HotkeyGroup, KeyboardKey, Resolution, TrackpadClickAction, format_controller_color,
-    step_controller_color,
+    AutoPairDiscoveryMode, BindableAction, ControllerButton, DEFAULT_MOONLIGHT_BIN, HotkeyAction,
+    HotkeyBinding, HotkeyGroup, KeyboardKey, Resolution, TrackpadClickAction,
+    format_controller_color, step_controller_color,
 };
 use crate::input::{ControllerLiveState, NavAction, format_hotkey_binding};
 use crate::state::navigation::{
@@ -357,6 +357,9 @@ impl AppState {
             SystemEvent::BluetoothHuntingChanged(hunting) => {
                 self.system_ui.bluetooth_hunting = hunting;
             }
+            SystemEvent::BluetoothPairingWindowChanged(until) => {
+                self.system_ui.bluetooth_pairing_window_until = until;
+            }
             SystemEvent::BluetoothPairingBusy(busy) => {
                 self.system_ui.bluetooth_pairing_busy = busy;
             }
@@ -702,10 +705,15 @@ impl AppState {
     /// Closes the active dropdown picker modal without applying changes.
     pub fn close_dropdown_modal(&mut self) {
         self.dropdown_modal = None;
+        self.topbar_gamepad_target = None;
         self.clamp_settings_and_addons_focus();
     }
 
     /// Applies the chosen option inside [`Self::dropdown_modal`] and closes it.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "flat dispatch over all DropdownKind variants"
+    )]
     pub fn select_dropdown_option(&mut self, index: usize) {
         let Some(modal) = self.dropdown_modal.take() else {
             return;
@@ -779,6 +787,44 @@ impl AppState {
                 } else {
                     self.system_ui.network_test_target_host_id = Some(chosen.value.clone());
                     self.status_banner = Some(format!("Network test target: {}", chosen.label));
+                }
+            }
+            DropdownKind::GamepadActions => {
+                let Some(entry) = self.topbar_gamepad_target.take() else {
+                    return;
+                };
+                self.pending_confirm = None;
+                match chosen.value.as_str() {
+                    "settings" => {
+                        self.clear_remap_capture_if_active();
+                        self.remap_profile_id = None;
+                        self.remap_from_controller_detail = false;
+                        self.controller_detail_id = Some(entry.profile_key);
+                        self.settings_sub_page = SettingsSubPage::ControllerDetail;
+                        self.power_origin = crate::state::PowerOrigin::Settings;
+                        self.focus = FocusRegion::Settings {
+                            category: SettingsCategory::ControllersAndBluetooth,
+                            pane: SettingsPane::Content { index: 0 },
+                        };
+                        self.pending_commands.push(AppCommand::RefreshBluetooth);
+                        self.pending_commands
+                            .push(AppCommand::UpdateBluetoothContext);
+                    }
+                    "disconnect" => {
+                        if let Some(mac) = entry.bt_mac {
+                            self.status_banner =
+                                Some(format!("Disconnecting {}...", entry.display_name));
+                            self.pending_commands
+                                .push(AppCommand::DisconnectBluetooth { mac });
+                            self.return_to_library();
+                        } else {
+                            self.status_banner = Some(format!(
+                                "{} is not connected over Bluetooth",
+                                entry.display_name
+                            ));
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1479,7 +1525,7 @@ impl AppState {
     fn activate_controllers_bt_row(&mut self, index: usize, forward: bool) {
         let bt_rows = self.bluetooth_section_item_count();
         if index < bt_rows {
-            self.activate_bluetooth_item(index);
+            self.activate_bluetooth_item(index, forward);
             return;
         }
         let hw_rows = self.system_ui.controllers_hw.len();
@@ -1568,11 +1614,11 @@ impl AppState {
                 2
             };
             if index == 0 || index == auto_connect_idx || index == auto_connect_idx + 1 {
-                self.activate_bluetooth_item(index);
+                self.activate_bluetooth_item(index, forward);
                 return true;
             }
         } else if matches!(index, 1 | 2) {
-            self.activate_bluetooth_item(index);
+            self.activate_bluetooth_item(index, forward);
             return true;
         }
         if matches!(index.checked_sub(bt_rows + hw_rows), Some(1..=5)) {
@@ -2013,7 +2059,21 @@ impl AppState {
         }
     }
 
-    fn activate_bluetooth_item(&mut self, index: usize) {
+    fn step_auto_pair_discovery_mode(&mut self, forward: bool) {
+        let next = if forward {
+            self.config.bluetooth.auto_pair_discovery_mode.next()
+        } else {
+            self.config.bluetooth.auto_pair_discovery_mode.prev()
+        };
+        self.config.bluetooth.auto_pair_discovery_mode = next;
+        self.config.bluetooth.auto_pair_controllers = next != AutoPairDiscoveryMode::ManualOnly;
+        self.status_banner = Some(format!("Auto-Pair Discovery: {}", next.label()));
+        self.pending_commands.push(AppCommand::SaveConfig);
+        self.pending_commands
+            .push(AppCommand::UpdateBluetoothContext);
+    }
+
+    fn activate_bluetooth_item(&mut self, index: usize, forward: bool) {
         if !matches!(self.system_ui.bluetooth, ToolResult::Available(_)) {
             if index == 1 {
                 self.config.bluetooth.auto_connect_controllers =
@@ -2022,11 +2082,7 @@ impl AppState {
                 self.pending_commands
                     .push(AppCommand::UpdateBluetoothContext);
             } else if index == 2 {
-                self.config.bluetooth.auto_pair_controllers =
-                    !self.config.bluetooth.auto_pair_controllers;
-                self.pending_commands.push(AppCommand::SaveConfig);
-                self.pending_commands
-                    .push(AppCommand::UpdateBluetoothContext);
+                self.step_auto_pair_discovery_mode(forward);
             } else {
                 self.pending_commands.push(AppCommand::RefreshBluetooth);
             }
@@ -2082,11 +2138,7 @@ impl AppState {
             self.pending_commands
                 .push(AppCommand::UpdateBluetoothContext);
         } else if index == auto_pair_idx {
-            self.config.bluetooth.auto_pair_controllers =
-                !self.config.bluetooth.auto_pair_controllers;
-            self.pending_commands.push(AppCommand::SaveConfig);
-            self.pending_commands
-                .push(AppCommand::UpdateBluetoothContext);
+            self.step_auto_pair_discovery_mode(forward);
         }
     }
 

@@ -8,7 +8,10 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use tokio::sync::{Notify, mpsc as tokio_mpsc};
 
-use crate::config::{AppLanguage, ControllerConfig, CountryRegion, LidCloseAction, PowerConfig};
+use crate::config::{
+    AppLanguage, AutoPairDiscoveryMode, ControllerConfig, CountryRegion, LidCloseAction,
+    PowerConfig,
+};
 use crate::error::SystemError;
 use crate::moonlight::service::StreamSuspension;
 use crate::system::ToolResult;
@@ -139,6 +142,9 @@ pub enum SystemEvent {
     UpdateInstallFinished(Result<(), String>),
     /// Background Bluetooth controller hunting active state changed.
     BluetoothHuntingChanged(bool),
+    /// Timed `On Display Wake` Bluetooth auto-pair window state changed (`Some(expires_at)` when
+    /// active, `None` when inactive, expired, or cancelled).
+    BluetoothPairingWindowChanged(Option<Instant>),
     /// Bluetooth pairing/connecting busy state changed (suppresses idle sleep).
     BluetoothPairingBusy(bool),
     /// Background auto-pair or reconnect succeeded for a controller.
@@ -171,7 +177,7 @@ enum BtManagerCommand {
         connected_gamepads: usize,
         manual_ui_active: bool,
         auto_connect_enabled: bool,
-        auto_pair_enabled: bool,
+        auto_pair_mode: AutoPairDiscoveryMode,
         known_controllers: Vec<String>,
     },
     RefreshSnapshot,
@@ -314,14 +320,14 @@ impl SystemService {
         connected_gamepads: usize,
         manual_ui_active: bool,
         auto_connect_enabled: bool,
-        auto_pair_enabled: bool,
+        auto_pair_mode: AutoPairDiscoveryMode,
         known_controllers: Vec<String>,
     ) {
         let _ = self.bt_cmd_tx.send(BtManagerCommand::UpdateContext {
             connected_gamepads,
             manual_ui_active,
             auto_connect_enabled,
-            auto_pair_enabled,
+            auto_pair_mode,
             known_controllers,
         });
     }
@@ -1216,6 +1222,33 @@ struct ScanChild {
 }
 
 impl ScanChild {
+    /// Returns `true` if a `bluetoothctl` scan child is currently running and has not exited.
+    fn is_alive(&mut self) -> bool {
+        if !self.active {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(child) = self.child.as_mut() {
+                match child.try_wait() {
+                    Ok(None) => return true,
+                    Ok(Some(_)) | Err(_) => {
+                        self.child = None;
+                        self.stdin = None;
+                        self.active = false;
+                        return false;
+                    }
+                }
+            }
+            self.active = false;
+            false
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     #[cfg_attr(
         not(target_os = "linux"),
         expect(
@@ -1226,7 +1259,7 @@ impl ScanChild {
         )
     )]
     async fn ensure_running(&mut self) -> bool {
-        if self.active {
+        if self.is_alive() {
             return true;
         }
         #[cfg(target_os = "linux")]
@@ -1287,6 +1320,10 @@ impl ScanChild {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "centralized Bluetooth actor supervising DRM wake detection, duty-cycled scans, and commands"
+)]
 async fn run_bluetooth_manager(
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<BtManagerCommand>,
     shutdown: Arc<AtomicBool>,
@@ -1298,8 +1335,19 @@ async fn run_bluetooth_manager(
     let mut coord = BluetoothCoordinator::default();
     let mut known_controllers: Vec<String> = Vec::new();
     let mut scan_child = ScanChild::default();
+    let mut drm_detector = display::DrmWakeDetector::default();
     let mut last_hunting = false;
+    let mut last_pairing_window: Option<Instant> = None;
+    let mut startup_wake_pending = true;
     let mut last_bt_result: DiffCache<ToolResult<BluetoothSnapshot>> = DiffCache::default();
+    let mut next_drm_poll_at: Option<Instant> = None;
+    let mut next_hunt_poll_at: Option<Instant> = None;
+
+    // Seed baseline DRM external output statuses without firing an initial edge.
+    let initial_drm = tokio::task::spawn_blocking(display::read_system_external_drm_statuses)
+        .await
+        .unwrap_or_default();
+    let _ = drm_detector.update(initial_drm);
 
     // Initial adapter power check (best-effort; fails silently on non-Linux or no HCI adapter).
     if has_linux_bluetooth_adapter().await
@@ -1311,12 +1359,23 @@ async fn run_bluetooth_manager(
     }
 
     while !shutdown.load(Ordering::Acquire) {
+        let now = Instant::now();
         let mut c = coord.context();
         c.stream_active = suspension.is_active();
         coord.update_context(c);
+        coord.tick(now);
 
-        let mode = coord.mode();
-        let hunting = matches!(mode, BluetoothMode::BackgroundHunt { .. });
+        let mode = coord.mode_at(now);
+        let hunting = matches!(
+            mode,
+            BluetoothMode::BackgroundHunt {
+                auto_pair_scanning: true,
+                ..
+            } | BluetoothMode::BackgroundHunt {
+                periodic_paused: true,
+                ..
+            }
+        );
         if hunting != last_hunting {
             last_hunting = hunting;
             send_event(
@@ -1327,27 +1386,96 @@ async fn run_bluetooth_manager(
             );
         }
 
+        let pairing_window = coord.pairing_window_expires_at(now);
+        if pairing_window != last_pairing_window {
+            last_pairing_window = pairing_window;
+            send_event(
+                &tx,
+                &ctx,
+                &suspension,
+                SystemEvent::BluetoothPairingWindowChanged(pairing_window),
+            );
+        }
+
         let need_scan = matches!(
             mode,
             BluetoothMode::ManualUi { scanning: true }
                 | BluetoothMode::BackgroundHunt {
-                    auto_pair: true,
+                    auto_pair_scanning: true,
                     ..
                 }
         );
         if need_scan {
-            let _ = scan_child.ensure_running().await;
+            if !scan_child.is_alive() {
+                if has_linux_bluetooth_adapter().await
+                    && matches!(bluetooth::is_powered().await, Ok(false))
+                {
+                    let mut c = coord.context();
+                    c.adapter_powered = false;
+                    coord.update_context(c);
+                    scan_child.stop().await;
+                    continue;
+                }
+                let _ = scan_child.ensure_running().await;
+            }
         } else {
             scan_child.stop().await;
         }
 
-        let poll_delay = match mode {
-            BluetoothMode::ManualUi { scanning: true } => bluetooth::LIVE_BT_SCAN_POLL_INTERVAL,
-            BluetoothMode::BackgroundHunt { .. } => bluetooth::HUNT_BT_POLL_INTERVAL,
-            BluetoothMode::Idle | BluetoothMode::ManualUi { scanning: false } => {
-                Duration::from_secs(3600)
+        let c_now = coord.context();
+        let monitor_drm = c_now.adapter_powered
+            && !c_now.stream_active
+            && !c_now.manual_ui_active
+            && c_now.connected_gamepads == 0
+            && c_now.auto_pair_mode == AutoPairDiscoveryMode::OnDisplayWake;
+        if monitor_drm {
+            if next_drm_poll_at.is_none() {
+                next_drm_poll_at = Some(now + bluetooth::DRM_WAKE_POLL_INTERVAL);
             }
+        } else {
+            next_drm_poll_at = None;
+        }
+
+        let hunt_interval = match mode {
+            BluetoothMode::ManualUi { scanning: true } => {
+                Some(bluetooth::LIVE_BT_SCAN_POLL_INTERVAL)
+            }
+            BluetoothMode::BackgroundHunt {
+                auto_pair_scanning: true,
+                ..
+            } => Some(bluetooth::HUNT_BT_POLL_INTERVAL),
+            BluetoothMode::BackgroundHunt {
+                auto_connect: true,
+                auto_pair_scanning: false,
+                ..
+            } => Some(bluetooth::PASSIVE_AUTO_CONNECT_POLL_INTERVAL),
+            BluetoothMode::Idle
+            | BluetoothMode::ManualUi { scanning: false }
+            | BluetoothMode::BackgroundHunt {
+                auto_connect: false,
+                auto_pair_scanning: false,
+                ..
+            } => None,
         };
+        if let Some(interval) = hunt_interval {
+            if next_hunt_poll_at.is_none() {
+                next_hunt_poll_at = Some(now + interval);
+            }
+        } else {
+            next_hunt_poll_at = None;
+        }
+
+        let mut next_wake_at = now + Duration::from_secs(3600);
+        if let Some(t) = next_drm_poll_at {
+            next_wake_at = next_wake_at.min(t);
+        }
+        if let Some(t) = next_hunt_poll_at {
+            next_wake_at = next_wake_at.min(t);
+        }
+        if let Some(t) = coord.next_transition_at(now) {
+            next_wake_at = next_wake_at.min(t);
+        }
+        let sleep_dur = next_wake_at.saturating_duration_since(now);
 
         tokio::select! {
             maybe_cmd = cmd_rx.recv() => {
@@ -1355,6 +1483,7 @@ async fn run_bluetooth_manager(
                 if matches!(cmd, BtManagerCommand::Shutdown) {
                     break;
                 }
+                let was_update_ctx = matches!(cmd, BtManagerCommand::UpdateContext { .. });
                 handle_bt_manager_cmd(
                     cmd,
                     &mut coord,
@@ -1366,34 +1495,64 @@ async fn run_bluetooth_manager(
                     &tx,
                     &ctx,
                 ).await;
+                if was_update_ctx && startup_wake_pending {
+                    startup_wake_pending = false;
+                    let _ = coord.trigger_display_wake_window(Instant::now());
+                }
+                next_hunt_poll_at = None;
             }
             () = suspension.wait_for_change() => {}
-            () = tokio::time::sleep(poll_delay) => {
-                match coord.mode() {
-                    BluetoothMode::ManualUi { scanning: true } => {
-                        if let Ok(snap) = bluetooth::get_snapshot().await {
-                            let res = ToolResult::Available(snap);
-                            if last_bt_result.should_emit(&res, false) {
-                                send_event(
-                                    &tx,
-                                    &ctx,
-                                    &suspension,
-                                    SystemEvent::BluetoothLoaded(res),
-                                );
+            () = tokio::time::sleep(sleep_dur) => {
+                let tick_now = Instant::now();
+                if let Some(due) = next_drm_poll_at
+                    && tick_now >= due
+                {
+                    next_drm_poll_at = Some(tick_now + bluetooth::DRM_WAKE_POLL_INTERVAL);
+                    let statuses = tokio::task::spawn_blocking(
+                        display::read_system_external_drm_statuses,
+                    )
+                    .await
+                    .unwrap_or_default();
+                    if drm_detector.update(statuses) {
+                        let _ = coord.trigger_display_wake_window(Instant::now());
+                        next_hunt_poll_at = None;
+                    }
+                }
+
+                if let Some(due) = next_hunt_poll_at
+                    && tick_now >= due
+                {
+                    next_hunt_poll_at = None;
+                    match coord.mode_at(tick_now) {
+                        BluetoothMode::ManualUi { scanning: true } => {
+                            if let Ok(snap) = bluetooth::get_snapshot().await {
+                                let res = ToolResult::Available(snap);
+                                if last_bt_result.should_emit(&res, false) {
+                                    send_event(
+                                        &tx,
+                                        &ctx,
+                                        &suspension,
+                                        SystemEvent::BluetoothLoaded(res),
+                                    );
+                                }
                             }
                         }
+                        BluetoothMode::BackgroundHunt {
+                            auto_connect,
+                            auto_pair_scanning,
+                            ..
+                        } if auto_connect || auto_pair_scanning => {
+                            run_bt_hunt_step(
+                                &mut coord,
+                                &known_controllers,
+                                &mut scan_child,
+                                &suspension,
+                                &tx,
+                                &ctx,
+                            ).await;
+                        }
+                        _ => {}
                     }
-                    BluetoothMode::BackgroundHunt { .. } => {
-                        run_bt_hunt_step(
-                            &mut coord,
-                            &known_controllers,
-                            &mut scan_child,
-                            &suspension,
-                            &tx,
-                            &ctx,
-                        ).await;
-                    }
-                    BluetoothMode::Idle | BluetoothMode::ManualUi { scanning: false } => {}
                 }
             }
         }
@@ -1423,7 +1582,7 @@ async fn handle_bt_manager_cmd(
             connected_gamepads,
             manual_ui_active,
             auto_connect_enabled,
-            auto_pair_enabled,
+            auto_pair_mode,
             known_controllers: next_known,
         } => {
             *known_controllers = next_known;
@@ -1434,7 +1593,7 @@ async fn handle_bt_manager_cmd(
             }
             c.manual_ui_active = manual_ui_active;
             c.auto_connect_enabled = auto_connect_enabled;
-            c.auto_pair_enabled = auto_pair_enabled;
+            c.auto_pair_mode = auto_pair_mode;
             coord.update_context(c);
         }
         BtManagerCommand::RefreshSnapshot => {

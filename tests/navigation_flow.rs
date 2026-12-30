@@ -2022,3 +2022,115 @@ fn remote_host_shutdown_configures_command_confirms_and_emits_command() {
         Some("Shutdown command sent to Gaming PC")
     );
 }
+
+#[test]
+fn top_bar_gamepad_selection_opens_settings_and_disconnects_controller() {
+    use docked::state::DropdownKind;
+    use docked::system::controller_hw::ControllerHwInfo;
+
+    let mut state = AppState::default();
+    state.status.connected_gamepads = 1;
+    state.apply_system_event(SystemEvent::ControllersHwUpdated(vec![ControllerHwInfo {
+        id: "AA:BB:CC:DD:EE:01".to_owned(),
+        mac: Some("AA:BB:CC:DD:EE:01".to_owned()),
+        name: "DualSense Wireless Controller".to_owned(),
+        battery_percent: Some(85),
+        charging: false,
+        player_slot: 0,
+        current_color_rgb: Some([0, 90, 255]),
+        supports_led: true,
+        led_target: None,
+    }]));
+
+    // Pressing Up from tile 0 lands on TopBarButton::Gamepad(0) when a gamepad is connected.
+    state.handle_action(NavAction::Up);
+    assert_eq!(state.focus, FocusRegion::TopBar(TopBarButton::Gamepad(0)));
+
+    // Pressing Confirm opens the quick-action dropdown with Settings & Disconnect.
+    state.handle_action(NavAction::Confirm);
+    let modal = state.dropdown_modal.as_ref().expect("dropdown should open");
+    assert_eq!(modal.kind, DropdownKind::GamepadActions);
+    assert_eq!(modal.options.len(), 2);
+    assert_eq!(modal.options[0].label, "Settings");
+    assert_eq!(modal.options[1].label, "Disconnect");
+
+    // Option 0 ("Settings") navigates straight to ControllerDetail for that controller.
+    state.handle_action(NavAction::Confirm);
+    assert!(state.dropdown_modal.is_none());
+    assert_eq!(
+        state.focus,
+        FocusRegion::Settings {
+            category: SettingsCategory::ControllersAndBluetooth,
+            pane: SettingsPane::Content { index: 0 },
+        }
+    );
+    assert_eq!(state.settings_sub_page, SettingsSubPage::ControllerDetail);
+    assert_eq!(
+        state.controller_detail_id.as_deref(),
+        Some("AA:BB:CC:DD:EE:01")
+    );
+    let _ = state.drain_commands();
+
+    // Return to home, select Gamepad(0) again, and choose Option 1 ("Disconnect").
+    state.return_to_library();
+    state.handle_action(NavAction::Up);
+    assert_eq!(state.focus, FocusRegion::TopBar(TopBarButton::Gamepad(0)));
+    state.handle_action(NavAction::Confirm);
+    state.handle_action(NavAction::Down); // Disconnect
+    state.handle_action(NavAction::Confirm);
+    assert!(state.dropdown_modal.is_none());
+    assert!(
+        state
+            .drain_commands()
+            .contains(&AppCommand::DisconnectBluetooth {
+                mac: "AA:BB:CC:DD:EE:01".to_owned(),
+            })
+    );
+}
+
+#[test]
+fn auto_pair_discovery_mode_steps_cleanly_in_controllers_and_bluetooth() {
+    use docked::config::AutoPairDiscoveryMode;
+
+    let mut state = AppState::default();
+    state.apply_system_event(SystemEvent::BluetoothLoaded(ToolResult::Available(
+        BluetoothSnapshot {
+            powered: true,
+            devices: Vec::new(),
+        },
+    )));
+    assert_eq!(
+        state.config.bluetooth.auto_pair_discovery_mode,
+        AutoPairDiscoveryMode::OnDisplayWake
+    );
+
+    // Collapsed BT rows: 0=Bluetooth, 1=Show Devices, 2=Auto-Connect, 3=Auto-Pair Discovery Mode.
+    state.open_settings_category(
+        SettingsCategory::ControllersAndBluetooth,
+        SettingsPane::Content { index: 3 },
+    );
+    let _ = state.drain_commands();
+
+    state.handle_action(NavAction::Right);
+    assert_eq!(
+        state.config.bluetooth.auto_pair_discovery_mode,
+        AutoPairDiscoveryMode::Periodic
+    );
+    assert!(state.config.bluetooth.auto_pair_controllers);
+
+    state.handle_action(NavAction::Right);
+    assert_eq!(
+        state.config.bluetooth.auto_pair_discovery_mode,
+        AutoPairDiscoveryMode::ManualOnly
+    );
+    assert!(!state.config.bluetooth.auto_pair_controllers);
+
+    state.handle_action(NavAction::Left);
+    assert_eq!(
+        state.config.bluetooth.auto_pair_discovery_mode,
+        AutoPairDiscoveryMode::Periodic
+    );
+    let cmds = state.drain_commands();
+    assert!(cmds.contains(&AppCommand::SaveConfig));
+    assert!(cmds.contains(&AppCommand::UpdateBluetoothContext));
+}

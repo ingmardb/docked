@@ -30,7 +30,6 @@ use crate::input::{
 use crate::moonlight::service::{MoonlightService, StreamSuspension};
 use crate::state::navigation::{LibraryView, SettingsCategory, SettingsSubPage};
 use crate::state::{AppCommand, AppState};
-use crate::system::controller_hw::ControllerHwInfo;
 use crate::system::power::{BatteryInfo, IdleAction, IdlePowerState, PowerAction};
 use crate::system::service::SystemService;
 use crate::system::updater;
@@ -51,6 +50,7 @@ pub mod pairing_modal;
 pub mod perf_overlay;
 pub mod settings_view;
 pub mod sidebar;
+pub(crate) mod status_icons;
 pub mod system_sidebar;
 pub mod theme;
 pub mod toast;
@@ -78,10 +78,6 @@ pub(crate) struct SettingsScrollKey {
 pub(crate) struct UiStringCache {
     clock_hm: Option<(u32, u32)>,
     clock_text: String,
-    pad_badge_count: Option<usize>,
-    pad_badge_batteries: Vec<(u8, bool)>,
-    pad_badge_text: String,
-    pad_badge_color: Option<egui::Color32>,
     battery_state: Option<BatteryInfo>,
     battery_text: String,
     tile_count: Option<(usize, &'static str)>,
@@ -94,6 +90,7 @@ pub(crate) struct UiStringCache {
     pub(crate) confirm_pulse: f32,
     pub(crate) osk_preview_buf: String,
     pub(crate) scratch_buf: String,
+    pub(crate) status_icons: status_icons::StatusIcons,
 }
 
 impl UiStringCache {
@@ -115,73 +112,11 @@ impl UiStringCache {
         &self.version_tag
     }
 
-    /// Returns cached `(label, color)` for the top-bar controller badge with zero per-frame
-    /// heap allocations when count and controller battery readings are unchanged.
-    pub(crate) fn pad_badge(
-        &mut self,
-        count: usize,
-        controllers_hw: &[ControllerHwInfo],
-    ) -> (&str, egui::Color32) {
-        if count == 0 {
-            return ("PAD: NONE", theme::ACCENT_MUTED);
-        }
-
-        let matches_cached = self.pad_badge_count == Some(count)
-            && self.pad_badge_color.is_some()
-            && controllers_hw
-                .iter()
-                .filter_map(|c| c.battery_percent.map(|p| (p, c.charging)))
-                .eq(self.pad_badge_batteries.iter().copied());
-
-        if !matches_cached {
-            self.pad_badge_count = Some(count);
-            self.pad_badge_batteries.clear();
-            self.pad_badge_batteries.extend(
-                controllers_hw
-                    .iter()
-                    .filter_map(|c| c.battery_percent.map(|p| (p, c.charging))),
-            );
-            self.pad_badge_text.clear();
-            let _ = write!(self.pad_badge_text, "PAD: {count}");
-
-            let color = if self.pad_badge_batteries.is_empty() {
-                theme::ACCENT_SUCCESS
-            } else {
-                let lowest = self
-                    .pad_badge_batteries
-                    .iter()
-                    .filter(|&&(_, chg)| !chg)
-                    .map(|&(pct, _)| pct)
-                    .min();
-                self.pad_badge_text.push_str(" • ");
-                for (idx, &(pct, chg)) in self.pad_badge_batteries.iter().enumerate() {
-                    if idx > 0 {
-                        self.pad_badge_text.push_str(" / ");
-                    }
-                    let suffix = if chg { "+" } else { "" };
-                    let _ = write!(self.pad_badge_text, "{pct}%{suffix}");
-                }
-                match lowest {
-                    Some(p) if p <= 10 => theme::ACCENT_DANGER,
-                    Some(p) if p <= 25 => theme::ACCENT_WARNING,
-                    _ => theme::ACCENT_SUCCESS,
-                }
-            };
-            self.pad_badge_color = Some(color);
-        }
-
-        (
-            &self.pad_badge_text,
-            self.pad_badge_color.unwrap_or(theme::ACCENT_SUCCESS),
-        )
-    }
-
     pub(crate) fn battery_text(&mut self, battery: BatteryInfo) -> &str {
         if self.battery_state != Some(battery) {
             self.battery_state = Some(battery);
             self.battery_text.clear();
-            let suffix = if battery.charging { "+" } else { "" };
-            let _ = write!(self.battery_text, "BAT {}%{suffix}", battery.percent);
+            let _ = write!(self.battery_text, "{}%", battery.percent);
         }
         &self.battery_text
     }
@@ -295,7 +230,7 @@ impl LauncherApp {
             0,
             false,
             config.bluetooth.auto_connect_controllers,
-            config.bluetooth.auto_pair_controllers,
+            config.bluetooth.auto_pair_discovery_mode,
             config.bluetooth.known_controllers.clone(),
         );
         if check_updates {
@@ -602,7 +537,7 @@ impl LauncherApp {
             self.state.status.connected_gamepads,
             self.state.is_bluetooth_manual_ui_active(),
             self.state.config.bluetooth.auto_connect_controllers,
-            self.state.config.bluetooth.auto_pair_controllers,
+            self.state.config.bluetooth.auto_pair_discovery_mode,
             self.state.config.bluetooth.known_controllers.clone(),
         );
     }
@@ -782,6 +717,7 @@ impl eframe::App for LauncherApp {
             self.activity_state = ActivityState::Streaming;
             self.confirm_pulse_at = None;
             self.ui_cache.confirm_pulse = 0.0;
+            self.state.system_ui.bluetooth_pairing_window_until = None;
             self.dispatch_commands(ctx);
             return;
         }
@@ -866,7 +802,10 @@ impl eframe::App for LauncherApp {
                     if count == 0 {
                         self.right_stick_scroll_y = 0.0;
                         self.state.held_gamepad_buttons = 0;
+                    } else {
+                        self.state.system_ui.bluetooth_pairing_window_until = None;
                     }
+                    self.state.clamp_settings_and_addons_focus();
                     self.sync_bt_context();
                     self.system.refresh_controller_hardware();
                 }
@@ -1060,6 +999,10 @@ impl eframe::App for LauncherApp {
         let idle_power_deadline =
             self.idle_power
                 .time_until_next_event(now, self.state.config.power, idle_suppressed);
+        let pairing_window_tick = self
+            .state
+            .bluetooth_pairing_window_remaining(now)
+            .map(|_| std::time::Duration::from_secs(1));
         let secs_until_next_minute = u64::from(60_u32.saturating_sub(Local::now().second())).max(1);
 
         let display_hz = self.state.active_display_mode().map(|(_, _, hz)| hz);
@@ -1074,6 +1017,7 @@ impl eframe::App for LauncherApp {
             confirm_pulse_active: self.confirm_pulse_at.is_some(),
             remap_deadline,
             idle_power_deadline,
+            pairing_window_tick,
             show_perf_stats: self.state.config.show_perf_stats,
             secs_until_next_minute,
             display_hz,
@@ -1172,25 +1116,22 @@ mod tests {
     }
 
     #[test]
-    fn pad_badge_cache_formats_battery_levels_and_reuses_buffer() {
+    fn battery_text_cache_formats_percentage_only() {
         let mut cache = UiStringCache::default();
-        assert_eq!(cache.pad_badge(0, &[]), ("PAD: NONE", theme::ACCENT_MUTED));
-        assert_eq!(cache.pad_badge(1, &[]), ("PAD: 1", theme::ACCENT_SUCCESS));
-
-        let hw = vec![ControllerHwInfo {
-            id: "ps5-1".to_owned(),
-            name: "DualSense".to_owned(),
-            mac: None,
-            battery_percent: Some(20),
-            charging: false,
-            player_slot: 0,
-            supports_led: true,
-            current_color_rgb: None,
-            led_target: None,
-        }];
-        let (label, color) = cache.pad_badge(1, &hw);
-        assert_eq!(label, "PAD: 1 • 20%");
-        assert_eq!(color, theme::ACCENT_WARNING);
+        assert_eq!(
+            cache.battery_text(BatteryInfo {
+                percent: 85,
+                charging: false,
+            }),
+            "85%"
+        );
+        assert_eq!(
+            cache.battery_text(BatteryInfo {
+                percent: 85,
+                charging: true,
+            }),
+            "85%"
+        );
     }
 
     #[test]
