@@ -436,6 +436,12 @@ fn draw_content_pane(
                             SettingsSubPage::DeviceNetworkInfo => {
                                 system_sidebar::show_device_network_info(ui, state, row_ctx)
                             }
+                            SettingsSubPage::ResourceMonitor => {
+                                system_sidebar::show_resource_monitor(ui, state, row_ctx)
+                            }
+                            SettingsSubPage::AudioTroubleshooting => {
+                                system_sidebar::show_audio_troubleshooting(ui, state, row_ctx)
+                            }
                             SettingsSubPage::AddonDetail { addon_index } => {
                                 sidebar::show_addon_detail(ui, state, addon_index, row_ctx)
                             }
@@ -502,6 +508,8 @@ fn sub_page_heading(state: &AppState) -> Option<Cow<'_, str>> {
         },
         SettingsSubPage::ControllerDetail => Some(Cow::Borrowed("Controller Settings")),
         SettingsSubPage::DeviceNetworkInfo => Some(Cow::Borrowed("Device IP & MAC Address")),
+        SettingsSubPage::ResourceMonitor => Some(Cow::Borrowed("Resource Monitor")),
+        SettingsSubPage::AudioTroubleshooting => Some(Cow::Borrowed("Audio Troubleshooting")),
         SettingsSubPage::AddonDetail { addon_index } => Some(Cow::Borrowed(
             state
                 .installed_addons

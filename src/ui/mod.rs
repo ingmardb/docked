@@ -168,6 +168,8 @@ pub struct LauncherApp {
     activity_state: ActivityState,
     frame_started_at: Instant,
     confirm_pulse_at: Option<Instant>,
+    last_resource_refresh: Option<Instant>,
+    resource_refresh_ticks: u32,
     idle_power: IdlePowerState,
     right_stick_scroll_y: f32,
     last_scroll_tick: Instant,
@@ -270,6 +272,8 @@ impl LauncherApp {
             activity_state: ActivityState::Idle,
             frame_started_at: now,
             confirm_pulse_at: None,
+            last_resource_refresh: None,
+            resource_refresh_ticks: 0,
             idle_power: IdlePowerState::new(now),
             right_stick_scroll_y: 0.0,
             last_scroll_tick: now,
@@ -467,6 +471,10 @@ impl LauncherApp {
                         == Some("Refreshing device network info...");
                     self.system.refresh_device_network_info(force_emit);
                 }
+                AppCommand::RefreshResources { include_storage } => {
+                    self.last_resource_refresh = Some(Instant::now());
+                    self.system.refresh_resources(include_storage);
+                }
                 AppCommand::RefreshSshStatus => self.system.refresh_ssh_status(),
                 AppCommand::SetSshEnabled(enable) => self.system.set_ssh_enabled(enable),
                 AppCommand::ConnectWifi { ssid, password } => {
@@ -489,12 +497,19 @@ impl LauncherApp {
                 }
                 AppCommand::SetBrightness(pct) => self.system.set_brightness(pct),
                 AppCommand::StepBrightness(delta) => self.system.step_brightness(delta),
-                AppCommand::RefreshAudio => self.system.refresh_audio(),
+                AppCommand::RefreshAudio => {
+                    let force_emit =
+                        self.state.status_banner.as_deref() == Some("Refreshing audio devices...");
+                    self.system.refresh_audio(force_emit);
+                }
                 AppCommand::SetDefaultAudioSink(id) => self.system.set_default_audio_sink(id),
                 AppCommand::SetAudioVolume(pct) => self.system.set_audio_volume(pct),
                 AppCommand::StepAudioVolume(delta) => self.system.step_audio_volume(delta),
                 AppCommand::ToggleAudioMute => self.system.toggle_audio_mute(),
                 AppCommand::PlayTestTone => self.system.play_test_tone(),
+                AppCommand::RunAudioDiagnostics => self.system.run_audio_diagnostics(),
+                AppCommand::RestartAudioStack => self.system.restart_audio_stack(),
+                AppCommand::ResetWirePlumberState => self.system.reset_wireplumber_state(),
                 AppCommand::RunNetworkTest { host_target } => {
                     self.system.run_network_test(host_target);
                 }
@@ -1075,6 +1090,40 @@ impl eframe::App for LauncherApp {
             .state
             .bluetooth_pairing_window_remaining(now)
             .map(|_| std::time::Duration::from_secs(1));
+
+        // Foreground-only Resource Monitor refresh (0% CPU / zero wakeups when page is closed).
+        let resource_monitor_deadline = if self.state.is_resource_monitor_open() {
+            let interval = if perf_mode {
+                std::time::Duration::from_secs(3)
+            } else {
+                std::time::Duration::from_secs(2)
+            };
+            match self.last_resource_refresh {
+                None => {
+                    self.last_resource_refresh = Some(now);
+                    self.resource_refresh_ticks = 0;
+                    self.system.refresh_resources(true);
+                    Some(interval)
+                }
+                Some(last) => {
+                    let elapsed = now.saturating_duration_since(last);
+                    if elapsed >= interval {
+                        self.last_resource_refresh = Some(now);
+                        self.resource_refresh_ticks = self.resource_refresh_ticks.wrapping_add(1);
+                        self.system
+                            .refresh_resources(self.resource_refresh_ticks.is_multiple_of(5));
+                        Some(interval)
+                    } else {
+                        Some(interval.saturating_sub(elapsed))
+                    }
+                }
+            }
+        } else {
+            self.last_resource_refresh = None;
+            self.resource_refresh_ticks = 0;
+            None
+        };
+
         let secs_until_next_minute = u64::from(60_u32.saturating_sub(Local::now().second())).max(1);
 
         let display_hz = self.state.active_display_mode().map(|(_, _, hz)| hz);
@@ -1090,6 +1139,7 @@ impl eframe::App for LauncherApp {
             remap_deadline,
             idle_power_deadline,
             pairing_window_tick,
+            resource_monitor_deadline,
             show_perf_stats: self.state.config.show_perf_stats,
             secs_until_next_minute,
             display_hz,

@@ -15,7 +15,7 @@ use crate::config::{
 use crate::error::SystemError;
 use crate::moonlight::service::StreamSuspension;
 use crate::system::ToolResult;
-use crate::system::audio::{self, AudioSnapshot};
+use crate::system::audio::{self, AudioDiagnosticsReport, AudioSnapshot};
 use crate::system::bluetooth::{
     self, BluetoothCoordinator, BluetoothMode, BluetoothSnapshot, HuntAction,
 };
@@ -24,6 +24,7 @@ use crate::system::display::{self, DisplayOutput, ScreenBlankState};
 use crate::system::locale;
 use crate::system::nettest::{self, NetworkTestReport};
 use crate::system::power::{self, BatteryInfo, InhibitorGuard, PowerAction};
+use crate::system::resources::{self, CpuSample, StorageMountInfo, SystemResourcesSnapshot};
 use crate::system::ssh::{self, SshStatus};
 use crate::system::updater::{self, DEFAULT_UPDATE_REPO, ReleaseInfo};
 use crate::system::wifi::{self, DeviceNetworkInfo, WifiSnapshot};
@@ -170,6 +171,10 @@ pub enum SystemEvent {
     SshStatusLoaded(ToolResult<SshStatus>),
     /// `OpenSSH` server enable/install/disable action completed.
     SshActionFinished(Result<SshStatus, String>),
+    /// On-demand foreground system resource snapshot loaded (CPU, RAM, GPU, Storage).
+    ResourcesLoaded(SystemResourcesSnapshot),
+    /// Read-only audio diagnostics finished with a summary report and log path.
+    AudioDiagnosticsFinished(AudioDiagnosticsReport),
 }
 
 enum BtManagerCommand {
@@ -211,6 +216,9 @@ pub struct SystemService {
     ctrl_profile_gen: Arc<AtomicU64>,
     bt_cmd_tx: tokio_mpsc::UnboundedSender<BtManagerCommand>,
     power_cmd_tx: tokio_mpsc::UnboundedSender<PowerManagerCommand>,
+    resource_prev_cpu: Arc<Mutex<Option<CpuSample>>>,
+    resource_prev_storage: Arc<Mutex<Vec<StorageMountInfo>>>,
+    resource_in_flight: Arc<AtomicBool>,
 }
 
 impl SystemService {
@@ -287,6 +295,9 @@ impl SystemService {
             ctrl_profile_gen,
             bt_cmd_tx,
             power_cmd_tx,
+            resource_prev_cpu: Arc::new(Mutex::new(None)),
+            resource_prev_storage: Arc::new(Mutex::new(Vec::new())),
+            resource_in_flight: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -680,7 +691,7 @@ impl SystemService {
     }
 
     /// Queries `PipeWire` audio sinks and volume asynchronously.
-    pub fn refresh_audio(&self) {
+    pub fn refresh_audio(&self, force_emit: bool) {
         let tx = self.tx.clone();
         let ctx = self.egui_ctx.clone();
         let suspension = Arc::clone(&self.suspension);
@@ -689,10 +700,77 @@ impl SystemService {
             let res = ToolResult::from_system_result(audio::get_snapshot().await);
             let should_send = cache
                 .lock()
-                .map_or(true, |mut g| g.audio.should_emit(&res, false));
+                .map_or(true, |mut g| g.audio.should_emit(&res, force_emit));
             if should_send {
                 send_event(&tx, &ctx, &suspension, SystemEvent::AudioLoaded(res));
             }
+        });
+    }
+
+    /// Runs read-only audio diagnostics asynchronously off the UI thread and writes the full
+    /// report to a user-writable log file.
+    pub fn run_audio_diagnostics(&self) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let suspension = Arc::clone(&self.suspension);
+        self.runtime.spawn(async move {
+            let report = audio::run_audio_diagnostics().await;
+            send_event(
+                &tx,
+                &ctx,
+                &suspension,
+                SystemEvent::AudioDiagnosticsFinished(report),
+            );
+        });
+    }
+
+    /// Safely restarts the user's `PipeWire` / `WirePlumber` stack without `sudo` and triggers
+    /// a forced audio device refresh.
+    pub fn restart_audio_stack(&self) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let suspension = Arc::clone(&self.suspension);
+        let cache = Arc::clone(&self.emitted_cache);
+        self.runtime.spawn(async move {
+            let res = audio::restart_audio_stack()
+                .await
+                .map_err(|err| err.to_string());
+            send_event(
+                &tx,
+                &ctx,
+                &suspension,
+                SystemEvent::AudioActionFinished(res),
+            );
+            let snap = ToolResult::from_system_result(audio::get_snapshot().await);
+            if let Ok(mut guard) = cache.lock() {
+                let _ = guard.audio.should_emit(&snap, true);
+            }
+            send_event(&tx, &ctx, &suspension, SystemEvent::AudioLoaded(snap));
+        });
+    }
+
+    /// Safely backs up `~/.local/state/wireplumber` to a timestamped directory, restarts the
+    /// user's `PipeWire` / `WirePlumber` stack, and triggers a forced audio device refresh.
+    pub fn reset_wireplumber_state(&self) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let suspension = Arc::clone(&self.suspension);
+        let cache = Arc::clone(&self.emitted_cache);
+        self.runtime.spawn(async move {
+            let res = audio::reset_wireplumber_state()
+                .await
+                .map_err(|err| err.to_string());
+            send_event(
+                &tx,
+                &ctx,
+                &suspension,
+                SystemEvent::AudioActionFinished(res),
+            );
+            let snap = ToolResult::from_system_result(audio::get_snapshot().await);
+            if let Ok(mut guard) = cache.lock() {
+                let _ = guard.audio.should_emit(&snap, true);
+            }
+            send_event(&tx, &ctx, &suspension, SystemEvent::AudioLoaded(snap));
         });
     }
 
@@ -814,6 +892,52 @@ impl SystemService {
                 &ctx,
                 &suspension,
                 SystemEvent::PowerActionFinished(res),
+            );
+        });
+    }
+
+    /// Collects a one-shot system resource snapshot (CPU, RAM, GPU, Storage) asynchronously
+    /// strictly on demand — never runs in the background. Drops overlapping requests if a
+    /// previous sample is still in flight on slower SBCs.
+    pub fn refresh_resources(&self, include_storage: bool) {
+        if self.suspension.is_active() {
+            return;
+        }
+        if self
+            .resource_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let suspension = Arc::clone(&self.suspension);
+        let prev_cpu_lock = Arc::clone(&self.resource_prev_cpu);
+        let prev_storage_lock = Arc::clone(&self.resource_prev_storage);
+        let in_flight = Arc::clone(&self.resource_in_flight);
+
+        let prev_cpu = prev_cpu_lock.lock().ok().and_then(|g| *g);
+        let prev_storage = prev_storage_lock
+            .lock()
+            .map_or_else(|_| Vec::new(), |g| g.clone());
+
+        self.runtime.spawn(async move {
+            let (snapshot, next_cpu) =
+                resources::collect_snapshot(prev_cpu, prev_storage, include_storage).await;
+            if let Ok(mut guard) = prev_cpu_lock.lock() {
+                *guard = next_cpu;
+            }
+            if let Ok(mut guard) = prev_storage_lock.lock() {
+                guard.clone_from(&snapshot.storage);
+            }
+            in_flight.store(false, Ordering::Release);
+            send_event(
+                &tx,
+                &ctx,
+                &suspension,
+                SystemEvent::ResourcesLoaded(snapshot),
             );
         });
     }

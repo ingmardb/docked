@@ -220,6 +220,10 @@ pub enum SettingsSubPage {
     ControllerDetail,
     /// Local device IPv4/IPv6 and MAC address details under `Settings -> Network`.
     DeviceNetworkInfo,
+    /// On-demand foreground resource monitor (CPU, RAM, GPU, Storage) under `Settings -> System`.
+    ResourceMonitor,
+    /// Read-only audio diagnostics & safe PipeWire/WirePlumber recovery under `Display & Audio`.
+    AudioTroubleshooting,
     /// Detail actions (Launch, Update, Uninstall) for an installed addon under `Settings -> Addons`.
     AddonDetail {
         /// Zero-based index into `AppState::installed_addons`.
@@ -303,6 +307,8 @@ pub enum SystemSettingRow {
     PerformanceMode,
     /// Show diagnostic performance stats overlay (FPS, frame time, state, RSS).
     ShowPerfStats,
+    /// Open foreground-only Resource Monitor (CPU, RAM, GPU, storage, temperature).
+    ResourceMonitor,
     /// Preferred language for system locale and Moonlight Qt.
     Language,
     /// Preferred country/region for timezone and Wi-Fi regulatory domain.
@@ -325,10 +331,11 @@ pub enum SystemSettingRow {
 
 impl SystemSettingRow {
     /// Ordered list of all System category rows.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::About,
         Self::PerformanceMode,
         Self::ShowPerfStats,
+        Self::ResourceMonitor,
         Self::Language,
         Self::Country,
         Self::AutoSleep,
@@ -347,15 +354,16 @@ impl SystemSettingRow {
             Self::About => 0,
             Self::PerformanceMode => 1,
             Self::ShowPerfStats => 2,
-            Self::Language => 3,
-            Self::Country => 4,
-            Self::AutoSleep => 5,
-            Self::ScreenOff => 6,
-            Self::LidClose => 7,
-            Self::SshServer => 8,
-            Self::AutoUpdates => 9,
-            Self::CheckForUpdates => 10,
-            Self::AboutDetails => 11,
+            Self::ResourceMonitor => 3,
+            Self::Language => 4,
+            Self::Country => 5,
+            Self::AutoSleep => 6,
+            Self::ScreenOff => 7,
+            Self::LidClose => 8,
+            Self::SshServer => 9,
+            Self::AutoUpdates => 10,
+            Self::CheckForUpdates => 11,
+            Self::AboutDetails => 12,
         }
     }
 

@@ -444,6 +444,15 @@ impl AppState {
                     }
                 }
             }
+            SystemEvent::ResourcesLoaded(snapshot) => {
+                let was_manual =
+                    self.status_banner.as_deref() == Some("Refreshing resource monitor...");
+                self.system_ui.resources = Some(snapshot);
+                if was_manual {
+                    self.status_banner = Some("Resource monitor refreshed".to_owned());
+                }
+                self.clamp_settings_and_addons_focus();
+            }
             SystemEvent::DisplayLoaded {
                 outputs,
                 brightness,
@@ -491,15 +500,43 @@ impl AppState {
                 self.pending_commands.push(AppCommand::RefreshDisplay);
             }
             SystemEvent::AudioLoaded(res) => {
+                let was_manual_refresh =
+                    self.status_banner.as_deref() == Some("Refreshing audio devices...");
+                let sink_count = match &res {
+                    ToolResult::Available(snap) => Some(snap.sinks.len()),
+                    ToolResult::Unavailable(_) | ToolResult::Error(_) => None,
+                };
                 self.system_ui.audio = res;
+                if was_manual_refresh {
+                    self.status_banner = Some(match sink_count {
+                        Some(0) => "Audio refreshed — no output devices found".to_owned(),
+                        Some(1) => "Audio refreshed — 1 output device found".to_owned(),
+                        Some(n) => format!("Audio refreshed — {n} output devices found"),
+                        None => "Audio devices refreshed".to_owned(),
+                    });
+                }
                 self.clamp_settings_and_addons_focus();
             }
             SystemEvent::AudioActionFinished(res) => {
+                self.system_ui.audio_recovery_busy = false;
                 self.status_banner = Some(match res {
                     Ok(msg) => msg,
                     Err(err) => format!("Audio error: {err}"),
                 });
                 self.pending_commands.push(AppCommand::RefreshAudio);
+            }
+            SystemEvent::AudioDiagnosticsFinished(report) => {
+                self.system_ui.audio_diagnostics_running = false;
+                let (fails, warns, _) = report.summary_counts();
+                self.system_ui.audio_diagnostics_report = Some(report);
+                self.status_banner = Some(if fails > 0 {
+                    format!("Audio diagnostics: {fails} failure(s), {warns} warning(s)")
+                } else if warns > 0 {
+                    format!("Audio diagnostics: {warns} warning(s)")
+                } else {
+                    "Audio diagnostics passed".to_owned()
+                });
+                self.clamp_settings_and_addons_focus();
             }
             SystemEvent::PowerActionFinished(res) => {
                 self.status_banner = Some(match res {
@@ -1057,6 +1094,34 @@ impl AppState {
             .map_or(1, |info| 1 + info.interfaces.len().max(1))
     }
 
+    /// Number of focusable informational cards shown above Refresh inside `ResourceMonitor`.
+    #[must_use]
+    pub fn resource_monitor_card_count(&self) -> usize {
+        self.system_ui
+            .resources
+            .as_ref()
+            .map_or(1, |snap| 4 + snap.storage.len().max(1))
+    }
+
+    /// Number of focusable report cards shown above the 3 recovery/rerun actions inside
+    /// `SettingsSubPage::AudioTroubleshooting`.
+    #[must_use]
+    pub fn audio_troubleshooting_card_count(&self) -> usize {
+        self.system_ui
+            .audio_diagnostics_report
+            .as_ref()
+            .map_or(1, |rep| {
+                // Summary/log card + 1 card per check item.
+                1 + rep.items.len()
+            })
+    }
+
+    /// Row index of `Run Audio Diagnostics` inside `Settings -> Display & Audio`.
+    #[must_use]
+    pub fn audio_diagnostics_row_index(&self) -> usize {
+        self.audio_row_count().saturating_sub(1)
+    }
+
     /// Number of focusable rows in `Settings -> Network` before the `WI-FI` section starts.
     #[must_use]
     pub fn network_pre_wifi_item_count(&self) -> usize {
@@ -1077,6 +1142,8 @@ impl AppState {
             SettingsSubPage::HotkeyDetail { action } => self.hotkey_detail_item_count(action),
             SettingsSubPage::ControllerDetail => ControllerDetailItem::ALL.len(),
             SettingsSubPage::DeviceNetworkInfo => self.device_network_info_card_count() + 1,
+            SettingsSubPage::ResourceMonitor => self.resource_monitor_card_count() + 1,
+            SettingsSubPage::AudioTroubleshooting => self.audio_troubleshooting_card_count() + 3,
             SettingsSubPage::AddonDetail { .. } => {
                 crate::state::navigation::AddonDetailItem::ALL.len()
             }
@@ -1108,8 +1175,11 @@ impl AppState {
 
     fn audio_row_count(&self) -> usize {
         match &self.system_ui.audio {
-            ToolResult::Available(snap) => snap.sinks.len() + 3,
-            ToolResult::Unavailable(_) | ToolResult::Error(_) => 1,
+            // 0=Volume, 1=Mute, 2=Test Audio, 3..3+sinks.max(1)=Sinks (or empty notice),
+            // + Refresh Audio Devices + Run Audio Diagnostics.
+            ToolResult::Available(snap) => 5 + snap.sinks.len().max(1),
+            // 0=Unavailable notice, 1=Refresh Audio Devices, 2=Run Audio Diagnostics.
+            ToolResult::Unavailable(_) | ToolResult::Error(_) => 3,
         }
     }
 
@@ -1202,6 +1272,33 @@ impl AppState {
                     self.status_banner = Some("Refreshing device network info...".to_owned());
                     self.pending_commands
                         .push(AppCommand::RefreshDeviceNetworkInfo);
+                }
+            }
+            SettingsSubPage::ResourceMonitor => {
+                if index == self.resource_monitor_card_count() {
+                    self.status_banner = Some("Refreshing resource monitor...".to_owned());
+                    self.pending_commands.push(AppCommand::RefreshResources {
+                        include_storage: true,
+                    });
+                }
+            }
+            SettingsSubPage::AudioTroubleshooting => {
+                let cards = self.audio_troubleshooting_card_count();
+                if index == cards {
+                    if !self.system_ui.audio_diagnostics_running {
+                        self.system_ui.audio_diagnostics_running = true;
+                        self.status_banner = Some("Running audio diagnostics...".to_owned());
+                        self.pending_commands.push(AppCommand::RunAudioDiagnostics);
+                    }
+                } else if index == cards + 1 {
+                    if !self.system_ui.audio_recovery_busy {
+                        self.system_ui.audio_recovery_busy = true;
+                        self.status_banner =
+                            Some("Restarting PipeWire & WirePlumber...".to_owned());
+                        self.pending_commands.push(AppCommand::RestartAudioStack);
+                    }
+                } else if index == cards + 2 && !self.system_ui.audio_recovery_busy {
+                    self.open_confirm_modal(ConfirmAction::ResetWirePlumberState);
                 }
             }
             SettingsSubPage::AddonDetail { .. } => {
@@ -1944,6 +2041,17 @@ impl AppState {
                 self.config.show_perf_stats = !self.config.show_perf_stats;
                 self.pending_commands.push(AppCommand::SaveConfig);
             }
+            SystemSettingRow::ResourceMonitor => {
+                self.pending_confirm = None;
+                self.settings_sub_page = SettingsSubPage::ResourceMonitor;
+                self.focus = FocusRegion::Settings {
+                    category: SettingsCategory::System,
+                    pane: SettingsPane::Content { index: 0 },
+                };
+                self.pending_commands.push(AppCommand::RefreshResources {
+                    include_storage: true,
+                });
+            }
             SystemSettingRow::Language => {
                 self.config.locale.language = if forward {
                     self.config.locale.language.next()
@@ -2091,20 +2199,13 @@ impl AppState {
             return;
         };
         if index == 0 {
-            self.pending_confirm = None;
-            let next_power = !snap.powered;
-            if !next_power {
-                self.system_ui.wifi_networks_expanded = false;
-                self.system_ui.wifi_scanning = false;
-                self.clamp_settings_and_addons_focus();
-            }
-            self.status_banner = Some(if next_power {
-                "Turning Wi-Fi on...".to_owned()
+            if snap.powered {
+                self.open_confirm_modal(ConfirmAction::DisableWifi);
             } else {
-                "Turning Wi-Fi off...".to_owned()
-            });
-            self.pending_commands
-                .push(AppCommand::SetWifiPower(next_power));
+                self.pending_confirm = None;
+                self.status_banner = Some("Turning Wi-Fi on...".to_owned());
+                self.pending_commands.push(AppCommand::SetWifiPower(true));
+            }
             return;
         }
         if index == 1 {
@@ -2196,15 +2297,14 @@ impl AppState {
         let auto_pair_idx = auto_connect_idx + 1;
 
         if index == 0 {
-            self.pending_confirm = None;
-            let next_power = !snap.powered;
-            if !next_power {
-                self.stop_bt_scan_if_active();
-                self.system_ui.bluetooth_devices_expanded = false;
-                self.clamp_settings_and_addons_focus();
+            if snap.powered {
+                self.open_confirm_modal(ConfirmAction::DisableBluetooth);
+            } else {
+                self.pending_confirm = None;
+                self.status_banner = Some("Turning Bluetooth on...".to_owned());
+                self.pending_commands
+                    .push(AppCommand::SetBluetoothPower(true));
             }
-            self.pending_commands
-                .push(AppCommand::SetBluetoothPower(next_power));
         } else if index == 1 {
             self.pending_confirm = None;
             let next_expanded = !self.system_ui.bluetooth_devices_expanded;
@@ -2419,11 +2519,36 @@ impl AppState {
         self.pending_commands.push(AppCommand::SetBrightness(next));
     }
 
+    fn open_audio_troubleshooting(&mut self) {
+        self.pending_confirm = None;
+        self.settings_sub_page = SettingsSubPage::AudioTroubleshooting;
+        self.focus = FocusRegion::Settings {
+            category: SettingsCategory::DisplayAndAudio,
+            pane: SettingsPane::Content { index: 0 },
+        };
+        if !self.system_ui.audio_diagnostics_running {
+            self.system_ui.audio_diagnostics_running = true;
+            self.status_banner = Some("Running audio diagnostics...".to_owned());
+            self.pending_commands.push(AppCommand::RunAudioDiagnostics);
+        }
+    }
+
     fn activate_audio_item(&mut self, index: usize, forward: bool) {
         let ToolResult::Available(snap) = &self.system_ui.audio else {
-            self.pending_commands.push(AppCommand::RefreshAudio);
+            match index {
+                0 | 1 => {
+                    self.status_banner = Some("Refreshing audio devices...".to_owned());
+                    self.pending_commands.push(AppCommand::RefreshAudio);
+                }
+                2 => self.open_audio_troubleshooting(),
+                _ => {}
+            }
             return;
         };
+        let sinks_rows = snap.sinks.len().max(1);
+        let refresh_idx = 3 + sinks_rows;
+        let diag_idx = refresh_idx + 1;
+
         if index == 0 {
             self.adjust_audio_volume(forward);
         } else if index == 1 {
@@ -2431,6 +2556,11 @@ impl AppState {
         } else if index == 2 {
             self.status_banner = Some("Playing test tone...".to_owned());
             self.pending_commands.push(AppCommand::PlayTestTone);
+        } else if index == refresh_idx {
+            self.status_banner = Some("Refreshing audio devices...".to_owned());
+            self.pending_commands.push(AppCommand::RefreshAudio);
+        } else if index == diag_idx {
+            self.open_audio_troubleshooting();
         } else if let Some(sink) = snap.sinks.get(index - 3) {
             self.pending_commands
                 .push(AppCommand::SetDefaultAudioSink(sink.id));

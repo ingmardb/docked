@@ -14,11 +14,14 @@ use crate::state::navigation::{
 };
 use crate::state::{AppState, ConfirmAction, PendingConfirm};
 use crate::system::ToolResult;
+use crate::system::audio::DiagnosticSeverity;
 use crate::system::power::PowerAction;
+use crate::system::resources::{format_bytes_binary, format_freq_mhz, format_uptime};
 use crate::ui::controls::{
     EmptyIcon, RowCtx, RowTone, action_row, color_stepper_row, compact_button_row, dropdown_row,
-    empty_state_card, focusable_info_card, nested_dropdown_container, section_header, slider_row,
-    status_row, status_row_with_swatch, stepper_row, sub_item_row, toggle_row,
+    empty_state_card, focusable_info_card, focusable_meter_card, nested_dropdown_container,
+    section_header, slider_row, status_row, status_row_with_swatch, stepper_row, sub_item_row,
+    toggle_row,
 };
 use crate::ui::theme;
 
@@ -73,6 +76,32 @@ pub(crate) fn show_display_audio_pane(
             }
             ui.add_space(8.0);
             idx += 1;
+
+            if action_row(
+                ui,
+                ctx,
+                idx,
+                "Refresh Audio Devices",
+                "Re-scan PipeWire / WirePlumber audio outputs",
+                RowTone::Normal,
+            ) {
+                clicked = Some(idx);
+            }
+            ui.add_space(8.0);
+            idx += 1;
+
+            if action_row(
+                ui,
+                ctx,
+                idx,
+                "Run Audio Diagnostics",
+                "Inspect PipeWire, WirePlumber, ALSA/HDMI status, and recovery tools",
+                RowTone::Normal,
+            ) {
+                clicked = Some(idx);
+            }
+            ui.add_space(8.0);
+            idx += 1;
         }
         ToolResult::Available(snap) => {
             let (vol_label, vol_frac): (Cow<'_, str>, f32) =
@@ -117,15 +146,29 @@ pub(crate) fn show_display_audio_pane(
             ui.add_space(8.0);
             idx += 1;
 
-            if !snap.sinks.is_empty() {
-                nested_dropdown_container(ui, 16.0, |ui| {
-                    ui.label(
-                        egui::RichText::new("OUTPUT DEVICES")
-                            .strong()
-                            .size(11.0)
-                            .color(theme::TEXT_SECONDARY),
-                    );
-                    ui.add_space(4.0);
+            nested_dropdown_container(ui, 16.0, |ui| {
+                ui.label(
+                    egui::RichText::new("OUTPUT DEVICES")
+                        .strong()
+                        .size(11.0)
+                        .color(theme::TEXT_SECONDARY),
+                );
+                ui.add_space(4.0);
+                if snap.sinks.is_empty() {
+                    if focusable_info_card(
+                        ui,
+                        ctx,
+                        idx,
+                        "No Audio Output Devices Found",
+                        &[(
+                            "Hint",
+                            "Use Refresh Audio Devices or Run Audio Diagnostics below",
+                        )],
+                    ) {
+                        clicked = Some(idx);
+                    }
+                    idx += 1;
+                } else {
                     for (sink_pos, sink) in snap.sinks.iter().enumerate() {
                         let (sub, badge) = if sink.is_default {
                             (
@@ -143,9 +186,35 @@ pub(crate) fn show_display_audio_pane(
                         }
                         idx += 1;
                     }
-                });
-                ui.add_space(8.0);
+                }
+            });
+            ui.add_space(8.0);
+
+            if action_row(
+                ui,
+                ctx,
+                idx,
+                "Refresh Audio Devices",
+                "Re-scan PipeWire / WirePlumber audio outputs",
+                RowTone::Normal,
+            ) {
+                clicked = Some(idx);
             }
+            ui.add_space(8.0);
+            idx += 1;
+
+            if action_row(
+                ui,
+                ctx,
+                idx,
+                "Run Audio Diagnostics",
+                "Check PipeWire, WirePlumber, ALSA/HDMI status, and recovery tools",
+                RowTone::Normal,
+            ) {
+                clicked = Some(idx);
+            }
+            ui.add_space(8.0);
+            idx += 1;
         }
     }
 
@@ -734,6 +803,374 @@ pub(crate) fn show_device_network_info(
         "Refresh Network Info",
         "Re-read IPv4, IPv6, and MAC addresses for all network adapters",
         RowTone::Normal,
+    ) {
+        clicked = Some(idx);
+    }
+
+    clicked
+}
+
+/// Renders `Settings -> System -> Resource Monitor` (CPU, RAM/Swap, GPU, Storage, and System).
+/// Telemetry is only sampled while this screen is open — zero background polling.
+#[expect(
+    clippy::too_many_lines,
+    reason = "renders CPU, RAM, GPU, storage mounts, system info, and refresh row sequentially"
+)]
+pub(crate) fn show_resource_monitor(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    ctx: RowCtx,
+) -> Option<usize> {
+    let mut clicked = None;
+    let mut idx = 0;
+
+    if let Some(snap) = state.system_ui.resources.as_ref() {
+        section_header(ui, "PROCESSOR");
+        let cpu_badge = snap
+            .cpu_usage_percent
+            .map_or_else(|| "Sampling...".to_owned(), |p| format!("{p:.0}%"));
+        let cores_str = snap.cpu_cores.max(1).to_string();
+        let freq_str = snap
+            .cpu_freq_mhz
+            .map_or_else(|| "Unavailable".to_owned(), format_freq_mhz);
+        let temp_str = snap
+            .cpu_temp_celsius
+            .map_or_else(|| "Unavailable".to_owned(), |c| format!("{c:.1} °C"));
+        let load_str = snap.load_avg.map_or_else(
+            || "Unavailable".to_owned(),
+            |(l1, l5, l15)| format!("{l1:.2} / {l5:.2} / {l15:.2}"),
+        );
+        if focusable_meter_card(
+            ui,
+            ctx,
+            idx,
+            "CPU",
+            snap.cpu_usage_percent,
+            Some(cpu_badge.as_str()),
+            &[
+                ("Logical Cores", cores_str.as_str()),
+                ("Clock Speed", freq_str.as_str()),
+                ("Temperature", temp_str.as_str()),
+                ("Load Avg (1 / 5 / 15m)", load_str.as_str()),
+            ],
+        ) {
+            clicked = Some(idx);
+        }
+        ui.add_space(10.0);
+        idx += 1;
+
+        section_header(ui, "MEMORY");
+        let ram_pct = (snap.ram_total_bytes > 0).then(|| snap.ram_used_percent());
+        let ram_badge = ram_pct.map(|p| format!("{p:.0}%"));
+        let ram_used_str = if snap.ram_total_bytes > 0 {
+            format!(
+                "{} / {}",
+                format_bytes_binary(snap.ram_used_bytes),
+                format_bytes_binary(snap.ram_total_bytes)
+            )
+        } else {
+            "Unavailable".to_owned()
+        };
+        let ram_avail_str = if snap.ram_total_bytes > 0 {
+            format_bytes_binary(snap.ram_total_bytes.saturating_sub(snap.ram_used_bytes))
+        } else {
+            "Unavailable".to_owned()
+        };
+        let swap_str = if snap.swap_total_bytes > 0 {
+            format!(
+                "{} / {} ({:.0}%)",
+                format_bytes_binary(snap.swap_used_bytes),
+                format_bytes_binary(snap.swap_total_bytes),
+                snap.swap_used_percent()
+            )
+        } else {
+            "None configured".to_owned()
+        };
+        if focusable_meter_card(
+            ui,
+            ctx,
+            idx,
+            "RAM & Swap",
+            ram_pct,
+            ram_badge.as_deref(),
+            &[
+                ("RAM Used", ram_used_str.as_str()),
+                ("RAM Available", ram_avail_str.as_str()),
+                ("Swap Used", swap_str.as_str()),
+            ],
+        ) {
+            clicked = Some(idx);
+        }
+        ui.add_space(10.0);
+        idx += 1;
+
+        section_header(ui, "GRAPHICS");
+        let gpu = &snap.gpu;
+        let gpu_badge = gpu
+            .busy_percent
+            .map(|p| format!("{p:.0}%"))
+            .or_else(|| gpu.freq_mhz.map(format_freq_mhz));
+        let driver_str = gpu.driver.as_deref().unwrap_or("Unavailable");
+        let gpu_busy_str = gpu.busy_percent.map_or_else(
+            || "Not exposed by driver".to_owned(),
+            |p| format!("{p:.0}%"),
+        );
+        let gpu_clock_str = match (gpu.freq_mhz, gpu.max_freq_mhz) {
+            (Some(cur), Some(max)) => {
+                format!("{} / {}", format_freq_mhz(cur), format_freq_mhz(max))
+            }
+            (Some(cur), None) => format_freq_mhz(cur),
+            _ => "Unavailable".to_owned(),
+        };
+        let gpu_vram_str = match (gpu.vram_used_bytes, gpu.vram_total_bytes) {
+            (Some(used), Some(total)) if total > 0 => {
+                format!(
+                    "{} / {}",
+                    format_bytes_binary(used),
+                    format_bytes_binary(total)
+                )
+            }
+            _ => "Shared system RAM".to_owned(),
+        };
+        let gpu_temp_str = gpu
+            .temp_celsius
+            .map_or_else(|| "Unavailable".to_owned(), |c| format!("{c:.1} °C"));
+        if focusable_meter_card(
+            ui,
+            ctx,
+            idx,
+            "GPU",
+            gpu.busy_percent,
+            gpu_badge.as_deref(),
+            &[
+                ("Driver", driver_str),
+                ("Utilization", gpu_busy_str.as_str()),
+                ("Clock Speed", gpu_clock_str.as_str()),
+                ("Memory", gpu_vram_str.as_str()),
+                ("Temperature", gpu_temp_str.as_str()),
+            ],
+        ) {
+            clicked = Some(idx);
+        }
+        ui.add_space(10.0);
+        idx += 1;
+
+        section_header(ui, "STORAGE");
+        if snap.storage.is_empty() {
+            if focusable_info_card(
+                ui,
+                ctx,
+                idx,
+                "Storage",
+                &[("Status", "Unavailable on this platform")],
+            ) {
+                clicked = Some(idx);
+            }
+            ui.add_space(10.0);
+            idx += 1;
+        } else {
+            for mount in &snap.storage {
+                let pct = mount.used_percent();
+                let badge = format!("{pct:.0}%");
+                let used_str = format!(
+                    "{} / {}",
+                    format_bytes_binary(mount.used_bytes),
+                    format_bytes_binary(mount.total_bytes)
+                );
+                let avail_str = format_bytes_binary(mount.avail_bytes);
+                let title = format!("Storage ({})", mount.mount_point);
+                if focusable_meter_card(
+                    ui,
+                    ctx,
+                    idx,
+                    &title,
+                    Some(pct),
+                    Some(badge.as_str()),
+                    &[("Used", used_str.as_str()), ("Free", avail_str.as_str())],
+                ) {
+                    clicked = Some(idx);
+                }
+                ui.add_space(8.0);
+                idx += 1;
+            }
+            ui.add_space(2.0);
+        }
+
+        section_header(ui, "SYSTEM");
+        let uptime_str = snap
+            .uptime_secs
+            .map_or_else(|| "Unavailable".to_owned(), format_uptime);
+        let kernel_str = snap.kernel_release.as_deref().unwrap_or("Unavailable");
+        let rss_str = snap
+            .app_rss_bytes
+            .map_or_else(|| "Unavailable".to_owned(), format_bytes_binary);
+        if focusable_info_card(
+            ui,
+            ctx,
+            idx,
+            "System & Docked Process",
+            &[
+                ("Uptime", uptime_str.as_str()),
+                ("Kernel", kernel_str),
+                ("Docked Memory (RSS)", rss_str.as_str()),
+                ("Polling Mode", "Active only while this page is open"),
+            ],
+        ) {
+            clicked = Some(idx);
+        }
+        ui.add_space(10.0);
+        idx += 1;
+    } else {
+        if focusable_info_card(
+            ui,
+            ctx,
+            idx,
+            "Sampling System Resources",
+            &[("Status", "Reading CPU, RAM, GPU, and storage metrics...")],
+        ) {
+            clicked = Some(idx);
+        }
+        ui.add_space(10.0);
+        idx += 1;
+    }
+
+    if action_row(
+        ui,
+        ctx,
+        idx,
+        "Refresh Now",
+        "Re-sample CPU, RAM, GPU, temperature, and storage immediately",
+        RowTone::Normal,
+    ) {
+        clicked = Some(idx);
+    }
+
+    clicked
+}
+
+/// Renders `Settings -> Display & Audio -> Audio Troubleshooting` showing read-only diagnostic
+/// pass/warn/fail checks, saved log path, and safe non-root recovery actions.
+#[expect(
+    clippy::too_many_lines,
+    reason = "renders summary/log card, diagnostic items, and 3 recovery/rerun action rows in one pass"
+)]
+pub(crate) fn show_audio_troubleshooting(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    ctx: RowCtx,
+) -> Option<usize> {
+    let mut clicked = None;
+    let mut idx = 0;
+
+    section_header(ui, "AUDIO DIAGNOSTICS");
+    if let Some(report) = state.system_ui.audio_diagnostics_report.as_ref() {
+        let (fails, warns, passes) = report.summary_counts();
+        let status_summary = if state.system_ui.audio_diagnostics_running {
+            "Re-running diagnostics...".to_owned()
+        } else {
+            format!("{passes} passed • {warns} warning(s) • {fails} failure(s)")
+        };
+        let log_display = report
+            .log_path
+            .as_deref()
+            .unwrap_or("Could not write diagnostic log file");
+        if focusable_info_card(
+            ui,
+            ctx,
+            idx,
+            "Diagnostics Summary",
+            &[
+                ("Result", status_summary.as_str()),
+                ("Saved Report", log_display),
+            ],
+        ) {
+            clicked = Some(idx);
+        }
+        ui.add_space(10.0);
+        idx += 1;
+
+        for item in &report.items {
+            let badge_color = match item.severity {
+                DiagnosticSeverity::Pass => theme::ACCENT_SUCCESS,
+                DiagnosticSeverity::Info => theme::ACCENT_MUTED,
+                DiagnosticSeverity::Warn => theme::ACCENT_WARNING,
+                DiagnosticSeverity::Fail => theme::ACCENT_DANGER,
+            };
+            let subtitle = match item.detail.as_deref() {
+                Some(detail) if !detail.is_empty() => format!("{} — {detail}", item.summary),
+                _ => item.summary.clone(),
+            };
+            if status_row(
+                ui,
+                ctx,
+                idx,
+                &item.check,
+                &subtitle,
+                Some((item.severity.badge_label(), badge_color)),
+                RowTone::Normal,
+            ) {
+                clicked = Some(idx);
+            }
+            ui.add_space(8.0);
+            idx += 1;
+        }
+    } else {
+        let status = if state.system_ui.audio_diagnostics_running {
+            "Checking PipeWire, WirePlumber, ALSA cards, IEC958 switches, and HDMI ELD..."
+        } else {
+            "Select 'Re-run Audio Diagnostics' below to collect a report"
+        };
+        if focusable_info_card(ui, ctx, idx, "Audio Diagnostics", &[("Status", status)]) {
+            clicked = Some(idx);
+        }
+        ui.add_space(10.0);
+        idx += 1;
+    }
+
+    section_header(ui, "SAFE RECOVERY");
+    let rerun_badge = state
+        .system_ui
+        .audio_diagnostics_running
+        .then_some(("RUNNING", theme::ACCENT_FOCUS));
+    if status_row(
+        ui,
+        ctx,
+        idx,
+        "Re-run Audio Diagnostics",
+        "Run read-only checks again and refresh the saved log file",
+        rerun_badge,
+        RowTone::Normal,
+    ) {
+        clicked = Some(idx);
+    }
+    ui.add_space(8.0);
+    idx += 1;
+
+    let busy_badge = state
+        .system_ui
+        .audio_recovery_busy
+        .then_some(("WORKING", theme::ACCENT_WARNING));
+    if status_row(
+        ui,
+        ctx,
+        idx,
+        "Restart Audio Stack",
+        "Restart PipeWire & WirePlumber (non-root) and refresh output devices",
+        busy_badge,
+        RowTone::Normal,
+    ) {
+        clicked = Some(idx);
+    }
+    ui.add_space(8.0);
+    idx += 1;
+
+    if action_row(
+        ui,
+        ctx,
+        idx,
+        "Reset WirePlumber State",
+        "Back up ~/.local/state/wireplumber to a timestamped folder and restart audio",
+        RowTone::Danger,
     ) {
         clicked = Some(idx);
     }
@@ -1778,6 +2215,14 @@ pub(crate) fn show_system_pane(
                 "Show Performance Stats",
                 "Show corner diagnostic HUD with FPS, frame time, activity state, gamepads, and RSS",
                 state.config.show_perf_stats,
+            ),
+            SystemSettingRow::ResourceMonitor => action_row(
+                ui,
+                ctx,
+                idx,
+                "Resource Monitor",
+                "View live CPU, RAM, GPU, temperature, and storage usage (active only while open)",
+                RowTone::Normal,
             ),
             SystemSettingRow::Language => stepper_row(
                 ui,

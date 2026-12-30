@@ -10,6 +10,7 @@ pub mod display;
 pub mod locale;
 pub mod nettest;
 pub mod power;
+pub mod resources;
 pub mod service;
 pub mod ssh;
 pub mod updater;
@@ -83,17 +84,59 @@ pub fn format_redacted_command(program: &str, args: &[&str]) -> String {
     out
 }
 
-/// Runs a Linux CLI utility asynchronously with an explicit timeout so hung system tools (such as
-/// a stalled Wi-Fi rescan) never block forever.
+/// Resolves the effective `XDG_RUNTIME_DIR` on Linux: returns the explicit environment variable
+/// when set and non-empty, otherwise falls back to `/run/user/<euid>` when that directory exists.
+#[must_use]
+pub fn resolve_effective_xdg_runtime_dir() -> (Option<String>, bool) {
+    if let Ok(val) = std::env::var("XDG_RUNTIME_DIR") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return (Some(trimmed.to_owned()), false);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::metadata("/proc/self") {
+            let candidate = format!("/run/user/{}", meta.uid());
+            if std::path::Path::new(&candidate).is_dir() {
+                return (Some(candidate), true);
+            }
+        }
+    }
+
+    (None, false)
+}
+
+/// Raw captured output from a timeout-bounded Linux command execution (used by read-only
+/// diagnostics that inspect exit status, stdout, and stderr without failing on non-zero exit).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CapturedCommandOutput {
+    pub(crate) success: bool,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+}
+
+/// Runs a Linux CLI utility asynchronously with an explicit timeout and `/run/user/<euid>`
+/// `XDG_RUNTIME_DIR` fallback, returning raw stdout/stderr/exit status even on non-zero exits.
 ///
 /// # Errors
 ///
-/// Returns [`SystemError::Unavailable`], [`SystemError::CommandFailed`], or [`SystemError::Io`].
-pub(crate) async fn run_linux_command_timeout(
+/// Returns [`SystemError::Unavailable`], [`SystemError::CommandFailed`] (on timeout), or
+/// [`SystemError::Io`].
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        clippy::unused_async,
+        reason = "async on Linux where it awaits tokio::process::Command"
+    )
+)]
+pub(crate) async fn run_linux_command_capture(
     program: &str,
     args: &[&str],
     timeout: std::time::Duration,
-) -> Result<String, SystemError> {
+) -> Result<CapturedCommandOutput, SystemError> {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (args, timeout);
@@ -108,15 +151,17 @@ pub(crate) async fn run_linux_command_timeout(
         use std::process::Stdio;
         use tokio::process::Command;
 
-        let fut = Command::new(program)
-            .args(args)
+        let mut cmd = Command::new(program);
+        cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .output();
+            .kill_on_drop(true);
+        if let (Some(runtime_dir), true) = resolve_effective_xdg_runtime_dir() {
+            cmd.env("XDG_RUNTIME_DIR", runtime_dir);
+        }
 
-        let output = tokio::time::timeout(timeout, fut)
+        let output = tokio::time::timeout(timeout, cmd.output())
             .await
             .map_err(|_| SystemError::CommandFailed {
                 command: format_redacted_command(program, args),
@@ -130,25 +175,45 @@ pub(crate) async fn run_linux_command_timeout(
                 }
             })?;
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            let msg = if stderr.is_empty() {
-                String::from_utf8_lossy(&output.stdout).trim().to_owned()
-            } else {
-                stderr
-            };
-            return Err(SystemError::CommandFailed {
-                command: format_redacted_command(program, args),
-                stderr: if msg.is_empty() {
-                    "command exited with non-zero status".to_owned()
-                } else {
-                    msg
-                },
-            });
-        }
-
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        Ok(CapturedCommandOutput {
+            success: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
     }
+}
+
+/// Runs a Linux CLI utility asynchronously with an explicit timeout so hung system tools (such as
+/// a stalled Wi-Fi rescan) never block forever.
+///
+/// Automatically falls back to `/run/user/<euid>` when `XDG_RUNTIME_DIR` is unset on Linux.
+///
+/// # Errors
+///
+/// Returns [`SystemError::Unavailable`], [`SystemError::CommandFailed`], or [`SystemError::Io`].
+pub(crate) async fn run_linux_command_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Result<String, SystemError> {
+    let captured = run_linux_command_capture(program, args, timeout).await?;
+    if !captured.success {
+        let stderr = captured.stderr.trim();
+        let msg = if stderr.is_empty() {
+            captured.stdout.trim()
+        } else {
+            stderr
+        };
+        return Err(SystemError::CommandFailed {
+            command: format_redacted_command(program, args),
+            stderr: if msg.is_empty() {
+                "command exited with non-zero status".to_owned()
+            } else {
+                msg.to_owned()
+            },
+        });
+    }
+    Ok(captured.stdout)
 }
 
 #[cfg(test)]

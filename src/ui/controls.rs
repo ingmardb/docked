@@ -340,6 +340,132 @@ pub(crate) fn info_card(ui: &mut egui::Ui, title: &str, lines: &[(&str, &str)]) 
     );
 }
 
+/// Renders a selectable (focusable, constant-size) informational card with an optional
+/// right-aligned summary value and a lightweight 2-rectangle horizontal usage bar (`0.0..=100.0`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "renders focusable card header, 2-rect usage meter, and key-value rows in one frame"
+)]
+pub(crate) fn focusable_meter_card(
+    ui: &mut egui::Ui,
+    ctx: RowCtx,
+    idx: usize,
+    title: &str,
+    percent: Option<f32>,
+    badge_text: Option<&str>,
+    lines: &[(&str, &str)],
+) -> bool {
+    let focused = ctx.is_focused(idx);
+    let pulse = if ctx.performance_mode {
+        0.0
+    } else {
+        ctx.confirm_pulse
+    };
+    let (fill, stroke, _, bar_color) = row_colors(focused, RowTone::Normal, pulse);
+    let meter_accent = percent.map_or(theme::ACCENT_FOCUS, |pct| {
+        if pct >= 90.0 {
+            theme::ACCENT_DANGER
+        } else if pct >= 75.0 {
+            theme::ACCENT_WARNING
+        } else {
+            theme::ACCENT_FOCUS
+        }
+    });
+
+    let response = show_constant_frame(
+        ui,
+        fill,
+        stroke,
+        CornerRadius::same(theme::RADIUS_CARD),
+        Margin {
+            left: 16,
+            right: 16,
+            top: 12,
+            bottom: 12,
+        },
+        |ui| {
+            ui.set_width(ui.available_width());
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 22.0),
+                egui::Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.label(
+                        RichText::new(title)
+                            .strong()
+                            .size(15.5)
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    if let Some(badge) = badge_text {
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            badge_pill(ui, badge, meter_accent, true);
+                        });
+                    }
+                },
+            );
+
+            if let Some(pct) = percent {
+                ui.add_space(6.0);
+                let frac = (pct / 100.0).clamp(0.0, 1.0);
+                let bar_h = 7.0;
+                let (bar_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), bar_h), Sense::hover());
+                let rounding = CornerRadius::same(3);
+                ui.painter().rect_filled(bar_rect, rounding, theme::BG_BASE);
+                let fill_w = (bar_rect.width() * frac).max(if frac > 0.0 { 4.0 } else { 0.0 });
+                if fill_w > 0.0 {
+                    let fill_rect = Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_h));
+                    ui.painter().rect_filled(fill_rect, rounding, meter_accent);
+                }
+            }
+
+            if !lines.is_empty() {
+                ui.add_space(6.0);
+                for &(key, val) in lines {
+                    let row_h = 20.0;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(ui.available_width(), row_h),
+                        egui::Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new(key)
+                                    .size(theme::FONT_SMALL)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                            ui.add_space(12.0);
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(val)
+                                            .strong()
+                                            .size(theme::FONT_SMALL)
+                                            .color(theme::TEXT_PRIMARY),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        },
+                    );
+                }
+            }
+        },
+    )
+    .response;
+
+    if focused {
+        let accent_bar = Rect::from_min_max(
+            Pos2::new(response.rect.min.x + 2.0, response.rect.min.y + 6.0),
+            Pos2::new(response.rect.min.x + 6.0, response.rect.max.y - 6.0),
+        );
+        ui.painter()
+            .rect_filled(accent_bar, CornerRadius::same(2), bar_color);
+    }
+
+    if focused && ctx.scroll_focused {
+        scroll_with_lead_in(ui, response.rect, idx == 0);
+    }
+    response.interact(Sense::click()).clicked()
+}
+
 /// Renders a selectable (focusable, constant-size) informational card for natural controller
 /// navigation even when pressing Confirm performs no action.
 pub(crate) fn focusable_info_card(

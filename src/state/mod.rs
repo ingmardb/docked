@@ -25,12 +25,13 @@ use crate::state::navigation::{
 };
 use crate::state::osk::{InputVisibility, OskKey, OskOutcome, OskState, OskTarget};
 use crate::system::ToolResult;
-use crate::system::audio::AudioSnapshot;
+use crate::system::audio::{AudioDiagnosticsReport, AudioSnapshot};
 use crate::system::bluetooth::BluetoothSnapshot;
 use crate::system::controller_hw::ControllerHwInfo;
 use crate::system::display::DisplayOutput;
 use crate::system::nettest::NetworkTestReport;
 use crate::system::power::{BatteryInfo, PowerAction};
+use crate::system::resources::SystemResourcesSnapshot;
 use crate::system::ssh::SshStatus;
 use crate::system::updater::ReleaseInfo;
 use crate::system::wifi::{DeviceNetworkInfo, WifiSnapshot};
@@ -377,6 +378,11 @@ pub enum AppCommand {
     SetWifiPower(bool),
     /// Refresh local device IPv4/IPv6 and MAC address details.
     RefreshDeviceNetworkInfo,
+    /// Collect a one-shot foreground system resource snapshot (CPU, RAM, GPU, Storage).
+    RefreshResources {
+        /// Whether to also query filesystem storage capacity (`df -kP`).
+        include_storage: bool,
+    },
     /// Query `OpenSSH` server installation and service status.
     RefreshSshStatus,
     /// Enable (installing `openssh-server` if missing) or disable SSH access.
@@ -443,6 +449,12 @@ pub enum AppCommand {
     ToggleAudioMute,
     /// Play a single short test tone on the active default audio output.
     PlayTestTone,
+    /// Run read-only audio diagnostics and save the full report to a user log file.
+    RunAudioDiagnostics,
+    /// Safely restart the user's `PipeWire` / `WirePlumber` stack without root privileges.
+    RestartAudioStack,
+    /// Back up `~/.local/state/wireplumber` to a timestamped directory and restart the audio stack.
+    ResetWirePlumberState,
     /// Run the asynchronous network diagnostics test (latency, jitter, packet loss, and speed).
     RunNetworkTest {
         /// Optional `(host_name, host_address)` to test latency/jitter against.
@@ -520,6 +532,8 @@ pub enum ConfirmAction {
     },
     /// Disconnect the active Wi-Fi connection.
     DisconnectWifi,
+    /// Turn off the Wi-Fi radio.
+    DisableWifi,
     /// Uninstall an installed GitHub addon and delete its directory.
     UninstallAddon {
         /// Addon manifest ID.
@@ -552,6 +566,10 @@ pub enum ConfirmAction {
         /// Device display name.
         name: String,
     },
+    /// Turn off the Bluetooth adapter (disconnects wireless Bluetooth controllers).
+    DisableBluetooth,
+    /// Back up `~/.local/state/wireplumber` to a timestamped directory and restart the audio stack.
+    ResetWirePlumberState,
 }
 
 impl ConfirmAction {
@@ -566,12 +584,15 @@ impl ConfirmAction {
             Self::ShutdownHost { .. } => "Shut Down Host PC?",
             Self::ForgetWifi { .. } => "Forget Wi-Fi Network?",
             Self::DisconnectWifi => "Disconnect Wi-Fi?",
+            Self::DisableWifi => "Turn Off Wi-Fi?",
             Self::UninstallAddon { .. } => "Uninstall Addon?",
             Self::ResetControllerDefaults => "Reset Controller Settings?",
             Self::ResetControllerProfileMappings { .. } => "Restore Default Mappings?",
             Self::ResetMoonlightDefaults => "Reset Moonlight Settings?",
             Self::DisconnectBluetooth { .. } => "Disconnect Bluetooth Device?",
             Self::RemoveBluetooth { .. } => "Forget Bluetooth Device?",
+            Self::DisableBluetooth => "Turn Off Bluetooth?",
+            Self::ResetWirePlumberState => "Reset WirePlumber State?",
         }
     }
 
@@ -592,6 +613,10 @@ impl ConfirmAction {
                 format!("Disconnect from '{ssid}' and delete the saved Wi-Fi password?")
             }
             Self::DisconnectWifi => "Drop the current wireless connection?".to_owned(),
+            Self::DisableWifi => {
+                "Turning off Wi-Fi will disconnect this device from your wireless network."
+                    .to_owned()
+            }
             Self::UninstallAddon { addon_name, .. } => {
                 format!("Run cleanup and permanently delete '{addon_name}' from disk?")
             }
@@ -614,6 +639,14 @@ impl ConfirmAction {
             Self::RemoveBluetooth { name, .. } => {
                 format!("Unpair and remove '{name}' from Bluetooth devices?")
             }
+            Self::DisableBluetooth => {
+                "Turning off Bluetooth will disconnect all wireless Bluetooth controllers. You may need a keyboard, mouse, or USB controller to turn it back on."
+                    .to_owned()
+            }
+            Self::ResetWirePlumberState => {
+                "Move ~/.local/state/wireplumber to a timestamped backup folder and restart PipeWire & WirePlumber? Your saved audio defaults will be cleared cleanly without deleting the backup."
+                    .to_owned()
+            }
         }
     }
 
@@ -627,6 +660,9 @@ impl ConfirmAction {
             Self::RemoveHost { .. } => "Remove Host",
             Self::ForgetWifi { .. } => "Forget Wi-Fi",
             Self::DisconnectWifi | Self::DisconnectBluetooth { .. } => "Disconnect",
+            Self::DisableWifi => "Turn Off Wi-Fi",
+            Self::DisableBluetooth => "Turn Off Bluetooth",
+            Self::ResetWirePlumberState => "Backup & Reset",
             Self::UninstallAddon { .. } => "Uninstall",
             Self::ResetControllerDefaults
             | Self::ResetControllerProfileMappings { .. }
@@ -707,6 +743,12 @@ pub struct SystemUiState {
     pub brightness_percent: Option<u8>,
     /// Latest `PipeWire` audio snapshot.
     pub audio: ToolResult<AudioSnapshot>,
+    /// Whether read-only audio diagnostics are currently running.
+    pub audio_diagnostics_running: bool,
+    /// Latest completed read-only audio diagnostics report, if any.
+    pub audio_diagnostics_report: Option<AudioDiagnosticsReport>,
+    /// Whether a safe audio recovery action (`Restart` / `Reset`) is currently in flight.
+    pub audio_recovery_busy: bool,
     /// SSID awaiting password entry via the masked On-Screen Keyboard.
     pub pending_wifi_ssid: Option<String>,
     /// Whether an asynchronous network diagnostics test is currently running.
@@ -725,6 +767,8 @@ pub struct SystemUiState {
     pub wifi_scanning: bool,
     /// Cached local device IPv4/IPv6 and MAC address details.
     pub device_network_info: Option<DeviceNetworkInfo>,
+    /// Latest foreground snapshot displayed inside `Settings -> System -> Resource Monitor`.
+    pub resources: Option<SystemResourcesSnapshot>,
     /// Latest `OpenSSH` server installation/service state.
     pub ssh_status: ToolResult<SshStatus>,
     /// Whether an SSH install/enable/disable operation is currently in progress.
@@ -752,6 +796,9 @@ impl Default for SystemUiState {
             display_mode_restored: false,
             brightness_percent: None,
             audio: ToolResult::Unavailable("Not loaded yet".to_owned()),
+            audio_diagnostics_running: false,
+            audio_diagnostics_report: None,
+            audio_recovery_busy: false,
             pending_wifi_ssid: None,
             network_testing: false,
             network_test_progress: None,
@@ -761,6 +808,7 @@ impl Default for SystemUiState {
             wifi_networks_expanded: false,
             wifi_scanning: false,
             device_network_info: None,
+            resources: None,
             ssh_status: ToolResult::Unavailable("Not checked yet".to_owned()),
             ssh_busy: false,
             controllers_hw: Vec::new(),
@@ -1055,6 +1103,19 @@ impl AppState {
                             .is_some_and(|m| m.eq_ignore_ascii_case(key))
                 })
         });
+    }
+
+    /// Returns `true` while the user is actively viewing `Settings -> System -> Resource Monitor`
+    /// (so foreground polling only runs while this view is visible).
+    #[must_use]
+    pub const fn is_resource_monitor_open(&self) -> bool {
+        matches!(
+            self.focus,
+            FocusRegion::Settings {
+                category: SettingsCategory::System,
+                ..
+            }
+        ) && matches!(self.settings_sub_page, SettingsSubPage::ResourceMonitor)
     }
 
     /// Returns whether the controller identified by `(source_key, is_primary_gamepad)` is allowed
@@ -1890,6 +1951,10 @@ impl AppState {
     }
 
     /// Executes a confirmed destructive [`ConfirmAction`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "flat dispatch over all confirmed destructive ConfirmAction variants"
+    )]
     pub fn execute_confirmed_action(&mut self, action: ConfirmAction) {
         self.pending_confirm = None;
         match action {
@@ -1936,6 +2001,13 @@ impl AppState {
             ConfirmAction::DisconnectWifi => {
                 self.pending_commands.push(AppCommand::DisconnectWifi);
             }
+            ConfirmAction::DisableWifi => {
+                self.system_ui.wifi_networks_expanded = false;
+                self.system_ui.wifi_scanning = false;
+                self.clamp_settings_and_addons_focus();
+                self.status_banner = Some("Turning Wi-Fi off...".to_owned());
+                self.pending_commands.push(AppCommand::SetWifiPower(false));
+            }
             ConfirmAction::UninstallAddon {
                 addon_id,
                 addon_name,
@@ -1974,6 +2046,23 @@ impl AppState {
                 self.status_banner = Some(format!("Forgetting Bluetooth device '{name}'..."));
                 self.pending_commands
                     .push(AppCommand::RemoveBluetooth { mac });
+            }
+            ConfirmAction::DisableBluetooth => {
+                self.stop_bt_scan_if_active();
+                self.system_ui.bluetooth_devices_expanded = false;
+                self.clamp_settings_and_addons_focus();
+                self.status_banner = Some("Turning Bluetooth off...".to_owned());
+                self.pending_commands
+                    .push(AppCommand::SetBluetoothPower(false));
+                self.pending_commands
+                    .push(AppCommand::UpdateBluetoothContext);
+            }
+            ConfirmAction::ResetWirePlumberState => {
+                self.system_ui.audio_recovery_busy = true;
+                self.status_banner =
+                    Some("Backing up WirePlumber state and restarting audio...".to_owned());
+                self.pending_commands
+                    .push(AppCommand::ResetWirePlumberState);
             }
         }
     }
@@ -3007,6 +3096,10 @@ impl AppState {
     }
 
     /// Steps back one level in fullscreen Settings (`SubPage -> Content -> Categories -> Library`).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "flat dispatch restoring parent focus for each SettingsSubPage"
+    )]
     pub fn settings_back(&mut self) {
         self.pending_confirm = None;
         let FocusRegion::Settings { category, pane } = self.focus else {
@@ -3087,6 +3180,23 @@ impl AppState {
                 self.focus = FocusRegion::Settings {
                     category: SettingsCategory::Network,
                     pane: SettingsPane::Content { index: 0 },
+                };
+            }
+            SettingsSubPage::ResourceMonitor => {
+                self.settings_sub_page = SettingsSubPage::None;
+                self.focus = FocusRegion::Settings {
+                    category: SettingsCategory::System,
+                    pane: SettingsPane::Content {
+                        index: crate::state::navigation::SystemSettingRow::ResourceMonitor.index(),
+                    },
+                };
+            }
+            SettingsSubPage::AudioTroubleshooting => {
+                self.settings_sub_page = SettingsSubPage::None;
+                let diag_idx = self.audio_diagnostics_row_index();
+                self.focus = FocusRegion::Settings {
+                    category: SettingsCategory::DisplayAndAudio,
+                    pane: SettingsPane::Content { index: diag_idx },
                 };
             }
             SettingsSubPage::None => match pane {

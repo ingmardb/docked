@@ -154,7 +154,8 @@ fn controller_can_navigate_system_performance_and_power_sleep_settings() {
     state.handle_action(NavAction::Confirm);
     assert!(state.config.show_perf_stats);
 
-    // Index 2: Language -> Right advances Auto -> English (US).
+    // Index 3: Resource Monitor row -> step past to Index 4 (Language).
+    state.handle_action(NavAction::Down);
     state.handle_action(NavAction::Down);
     state.handle_action(NavAction::Right);
     assert_eq!(state.config.locale.language, AppLanguage::EnglishUs);
@@ -851,10 +852,10 @@ fn display_dropdowns_dedupe_resolutions_and_hide_single_output_or_single_refresh
     // Single output + 1080p has 2 refresh rates => Resolution + Refresh Rate (2 dropdown rows).
     assert_eq!(state.display_dropdown_row_count(), 2);
 
-    // Open Display & Audio -> Resolution dropdown (audio=1 unavailable, ui_scale=1 => idx 2).
+    // Open Display & Audio -> Resolution dropdown (audio=3 unavailable+refresh+diag, ui_scale=1 => idx 4).
     state.open_settings_category(
         SettingsCategory::DisplayAndAudio,
-        SettingsPane::Content { index: 2 },
+        SettingsPane::Content { index: 4 },
     );
     let _ = state.drain_commands();
     state.handle_action(NavAction::Confirm);
@@ -1754,6 +1755,21 @@ fn wifi_power_toggle_turns_radio_off_collapses_networks_and_supports_horizontal_
 
     state.handle_action(NavAction::Up); // index 4 = Wi-Fi toggle
     state.handle_action(NavAction::Confirm);
+    // Turning Wi-Fi OFF opens confirmation modal with Cancel focused by default.
+    assert_eq!(
+        state.pending_confirm,
+        Some(PendingConfirm::Modal {
+            action: ConfirmAction::DisableWifi,
+            confirm_focused: false,
+        })
+    );
+    assert!(state.system_ui.wifi_networks_expanded);
+    assert_eq!(state.drain_commands(), Vec::<AppCommand>::new());
+
+    // Confirming turns Wi-Fi off and collapses the networks drawer.
+    state.handle_action(NavAction::Right);
+    state.handle_action(NavAction::Confirm);
+    assert!(state.pending_confirm.is_none());
     assert!(!state.system_ui.wifi_networks_expanded);
     assert_eq!(
         state.drain_commands(),
@@ -1769,8 +1785,9 @@ fn wifi_power_toggle_turns_radio_off_collapses_networks_and_supports_horizontal_
     )));
     assert_eq!(state.wifi_section_item_count(), 2);
 
-    // Turning Wi-Fi back on via horizontal Right arrow emits SetWifiPower(true).
+    // Turning Wi-Fi back on via horizontal Right arrow is immediate (no confirmation modal).
     state.handle_action(NavAction::Right);
+    assert!(state.pending_confirm.is_none());
     assert_eq!(state.drain_commands(), vec![AppCommand::SetWifiPower(true)]);
 }
 
@@ -2292,10 +2309,10 @@ fn display_mode_persists_on_selection_and_restores_once_on_startup() {
             .any(|c| matches!(c, AppCommand::ApplyDisplayMode { .. }))
     );
 
-    // Selecting a new resolution saves config.display and emits SaveConfig (idx 2: audio=0, ui_scale=1).
+    // Selecting a new resolution saves config.display and emits SaveConfig (idx 4: audio=3, ui_scale=1).
     state.open_settings_category(
         SettingsCategory::DisplayAndAudio,
-        SettingsPane::Content { index: 2 },
+        SettingsPane::Content { index: 4 },
     );
     state.handle_action(NavAction::Confirm); // Open resolution dropdown (4K is idx 0, 1080p is idx 1)
     let _ = state.drain_commands();
@@ -2422,5 +2439,291 @@ fn controller_detail_ui_control_permission_and_disconnect_work_cleanly() {
     assert_eq!(
         state.controller_ui_control_mode("BB:11:22:33:44:02"),
         ControllerUiControlMode::Off
+    );
+}
+
+#[test]
+fn turning_bluetooth_off_requires_confirmation_modal_while_turning_on_is_immediate() {
+    let mut state = AppState::default();
+    state.apply_system_event(SystemEvent::BluetoothLoaded(ToolResult::Available(
+        BluetoothSnapshot {
+            powered: true,
+            devices: Vec::new(),
+        },
+    )));
+
+    state.open_settings_category(
+        SettingsCategory::ControllersAndBluetooth,
+        SettingsPane::Content { index: 0 },
+    );
+    let _ = state.drain_commands();
+
+    // Turning Bluetooth OFF opens a confirmation modal with Cancel focused by default.
+    state.handle_action(NavAction::Confirm);
+    assert_eq!(
+        state.pending_confirm,
+        Some(PendingConfirm::Modal {
+            action: ConfirmAction::DisableBluetooth,
+            confirm_focused: false,
+        })
+    );
+    assert_eq!(state.drain_commands(), Vec::<AppCommand>::new());
+
+    // Pressing Confirm while Cancel is focused aborts safely without disabling Bluetooth.
+    state.handle_action(NavAction::Confirm);
+    assert!(state.pending_confirm.is_none());
+    assert_eq!(state.drain_commands(), Vec::<AppCommand>::new());
+
+    // Re-open, move to Turn Off Bluetooth, and confirm -> emits SetBluetoothPower(false).
+    state.handle_action(NavAction::Confirm);
+    state.handle_action(NavAction::Right);
+    state.handle_action(NavAction::Confirm);
+    assert!(state.pending_confirm.is_none());
+    let cmds = state.drain_commands();
+    assert!(cmds.contains(&AppCommand::SetBluetoothPower(false)));
+    assert!(cmds.contains(&AppCommand::UpdateBluetoothContext));
+
+    // When Bluetooth is OFF, toggling it ON happens immediately with no modal.
+    state.apply_system_event(SystemEvent::BluetoothLoaded(ToolResult::Available(
+        BluetoothSnapshot {
+            powered: false,
+            devices: Vec::new(),
+        },
+    )));
+    let _ = state.drain_commands();
+    state.handle_action(NavAction::Confirm);
+    assert!(state.pending_confirm.is_none());
+    assert_eq!(
+        state.drain_commands(),
+        vec![AppCommand::SetBluetoothPower(true)]
+    );
+}
+
+#[test]
+fn resource_monitor_opens_on_demand_refreshes_and_stops_when_closed() {
+    use docked::system::resources::{GpuResourceInfo, StorageMountInfo, SystemResourcesSnapshot};
+
+    let mut state = AppState::default();
+    assert!(!state.is_resource_monitor_open());
+
+    state.open_settings_category(
+        SettingsCategory::System,
+        SettingsPane::Content {
+            index: SystemSettingRow::ResourceMonitor.index(),
+        },
+    );
+    let _ = state.drain_commands();
+    assert!(!state.is_resource_monitor_open());
+
+    // Activating Resource Monitor opens the sub-page and triggers an on-demand sample.
+    state.handle_action(NavAction::Confirm);
+    assert!(state.is_resource_monitor_open());
+    assert_eq!(state.settings_sub_page, SettingsSubPage::ResourceMonitor);
+    assert_eq!(
+        state.drain_commands(),
+        vec![AppCommand::RefreshResources {
+            include_storage: true,
+        }]
+    );
+
+    // Loading a snapshot populates 5 focusable cards (CPU, RAM, GPU, 1 mount, System) + Refresh.
+    state.apply_system_event(SystemEvent::ResourcesLoaded(SystemResourcesSnapshot {
+        cpu_usage_percent: Some(24.5),
+        cpu_cores: 4,
+        cpu_freq_mhz: Some(1800),
+        cpu_temp_celsius: Some(49.0),
+        load_avg: Some((0.45, 0.32, 0.28)),
+        ram_used_bytes: 1_500_000_000,
+        ram_total_bytes: 4_000_000_000,
+        swap_used_bytes: 0,
+        swap_total_bytes: 0,
+        gpu: GpuResourceInfo {
+            driver: Some("v3d".to_owned()),
+            busy_percent: Some(18.0),
+            freq_mhz: Some(500),
+            max_freq_mhz: Some(800),
+            vram_used_bytes: None,
+            vram_total_bytes: None,
+            temp_celsius: None,
+        },
+        storage: vec![StorageMountInfo {
+            mount_point: "/".to_owned(),
+            used_bytes: 12_000_000_000,
+            total_bytes: 32_000_000_000,
+            avail_bytes: 19_000_000_000,
+        }],
+        uptime_secs: Some(3720),
+        kernel_release: Some("6.12.22".to_owned()),
+        app_rss_bytes: Some(48_000_000),
+    }));
+    assert_eq!(state.resource_monitor_card_count(), 5);
+
+    // Moving to Refresh Now (index 5) and pressing Confirm requests a full refresh.
+    for _ in 0..5 {
+        state.handle_action(NavAction::Down);
+    }
+    state.handle_action(NavAction::Confirm);
+    assert_eq!(
+        state.drain_commands(),
+        vec![AppCommand::RefreshResources {
+            include_storage: true,
+        }]
+    );
+
+    // Pressing Back closes Resource Monitor (stopping all foreground refresh scheduling)
+    // and returns focus to SystemSettingRow::ResourceMonitor.
+    state.handle_action(NavAction::Back);
+    assert!(!state.is_resource_monitor_open());
+    assert_eq!(state.settings_sub_page, SettingsSubPage::None);
+    assert_eq!(
+        state.focus,
+        FocusRegion::Settings {
+            category: SettingsCategory::System,
+            pane: SettingsPane::Content {
+                index: SystemSettingRow::ResourceMonitor.index(),
+            },
+        }
+    );
+}
+
+#[test]
+fn audio_refresh_with_empty_sinks_emits_command_and_feedback() {
+    use docked::system::audio::{AudioSnapshot, AudioVolume};
+
+    let mut state = AppState::default();
+    state.apply_system_event(SystemEvent::AudioLoaded(ToolResult::Available(
+        AudioSnapshot {
+            sinks: Vec::new(),
+            volume: Some(AudioVolume {
+                percent: 50,
+                muted: false,
+            }),
+        },
+    )));
+
+    // Empty sinks still expose: 0=Volume, 1=Mute, 2=Test Audio, 3=Empty Notice,
+    // 4=Refresh Audio Devices, 5=Run Audio Diagnostics.
+    state.open_settings_category(
+        SettingsCategory::DisplayAndAudio,
+        SettingsPane::Content { index: 4 },
+    );
+    let _ = state.drain_commands();
+
+    state.handle_action(NavAction::Confirm);
+    assert_eq!(
+        state.status_banner.as_deref(),
+        Some("Refreshing audio devices...")
+    );
+    assert_eq!(state.drain_commands(), vec![AppCommand::RefreshAudio]);
+    state.apply_system_event(SystemEvent::AudioLoaded(ToolResult::Available(
+        AudioSnapshot {
+            sinks: Vec::new(),
+            volume: None,
+        },
+    )));
+    assert_eq!(
+        state.status_banner.as_deref(),
+        Some("Audio refreshed — no output devices found")
+    );
+}
+
+#[test]
+fn audio_troubleshooting_diagnostics_and_recovery_actions() {
+    use docked::system::audio::{
+        AudioDiagnosticItem, AudioDiagnosticsReport, AudioSnapshot, DiagnosticSeverity,
+    };
+
+    let mut state = AppState::default();
+    state.apply_system_event(SystemEvent::AudioLoaded(ToolResult::Available(
+        AudioSnapshot {
+            sinks: Vec::new(),
+            volume: None,
+        },
+    )));
+    state.open_settings_category(
+        SettingsCategory::DisplayAndAudio,
+        SettingsPane::Content { index: 5 },
+    );
+    let _ = state.drain_commands();
+
+    // Index 5 (Run Audio Diagnostics) opens AudioTroubleshooting sub-page.
+    state.handle_action(NavAction::Confirm);
+    assert_eq!(
+        state.settings_sub_page,
+        SettingsSubPage::AudioTroubleshooting
+    );
+    assert!(state.system_ui.audio_diagnostics_running);
+    assert_eq!(
+        state.drain_commands(),
+        vec![AppCommand::RunAudioDiagnostics]
+    );
+
+    // Diagnostics complete with 2 check items -> 3 cards (summary + 2 items), actions at 3/4/5.
+    state.apply_system_event(SystemEvent::AudioDiagnosticsFinished(
+        AudioDiagnosticsReport {
+            items: vec![
+                AudioDiagnosticItem {
+                    check: "User Audio Services".to_owned(),
+                    severity: DiagnosticSeverity::Pass,
+                    summary: "pipewire=active • pipewire-pulse=active • wireplumber=active"
+                        .to_owned(),
+                    detail: None,
+                },
+                AudioDiagnosticItem {
+                    check: "Hardware vs. PipeWire Sinks".to_owned(),
+                    severity: DiagnosticSeverity::Fail,
+                    summary: "1 ALSA card(s) found, but wpctl lists 0 output sinks".to_owned(),
+                    detail: Some("Try Restart Audio Stack".to_owned()),
+                },
+            ],
+            log_path: Some("/tmp/audio-diagnostics.log".to_owned()),
+            raw_log: "sample".to_owned(),
+        },
+    ));
+    assert!(!state.system_ui.audio_diagnostics_running);
+    assert_eq!(state.audio_troubleshooting_card_count(), 3);
+
+    // Index 4 = Restart Audio Stack.
+    for _ in 0..4 {
+        state.handle_action(NavAction::Down);
+    }
+    state.handle_action(NavAction::Confirm);
+    assert!(state.system_ui.audio_recovery_busy);
+    assert_eq!(state.drain_commands(), vec![AppCommand::RestartAudioStack]);
+    state.apply_system_event(SystemEvent::AudioActionFinished(Ok(
+        "Audio stack restarted".to_owned(),
+    )));
+    assert!(!state.system_ui.audio_recovery_busy);
+    let _ = state.drain_commands();
+
+    // Index 5 = Reset WirePlumber State -> opens confirmation modal (Cancel focused by default).
+    state.handle_action(NavAction::Down);
+    state.handle_action(NavAction::Confirm);
+    assert_eq!(
+        state.pending_confirm,
+        Some(PendingConfirm::Modal {
+            action: ConfirmAction::ResetWirePlumberState,
+            confirm_focused: false,
+        })
+    );
+    assert_eq!(state.drain_commands(), Vec::<AppCommand>::new());
+
+    // Confirming emits ResetWirePlumberState.
+    state.handle_action(NavAction::Right);
+    state.handle_action(NavAction::Confirm);
+    assert_eq!(
+        state.drain_commands(),
+        vec![AppCommand::ResetWirePlumberState]
+    );
+
+    // Back returns cleanly to Run Audio Diagnostics in Display & Audio.
+    state.handle_action(NavAction::Back);
+    assert_eq!(state.settings_sub_page, SettingsSubPage::None);
+    assert_eq!(
+        state.focus,
+        FocusRegion::Settings {
+            category: SettingsCategory::DisplayAndAudio,
+            pane: SettingsPane::Content { index: 5 },
+        }
     );
 }

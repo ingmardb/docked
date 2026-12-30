@@ -916,6 +916,21 @@ configure_services() {
 
     loginctl enable-linger "${KIOSK_USER}" 2>/dev/null || true
     systemctl --global enable pipewire.socket pipewire-pulse.socket wireplumber.service 2>/dev/null || true
+
+    # Warn if another user with systemd linger enabled is also in the 'audio' group, because
+    # competing PipeWire/WirePlumber user sessions can race for ALSA playback hardware at boot.
+    if [[ -d /var/lib/systemd/linger ]]; then
+        local linger_entry other_user
+        for linger_entry in /var/lib/systemd/linger/*; do
+            [[ -f "${linger_entry}" ]] || continue
+            other_user="$(basename "${linger_entry}")"
+            [[ "${other_user}" == "${KIOSK_USER}" ]] && continue
+            if id -nG "${other_user}" 2>/dev/null | tr ' ' '\n' | grep -qx 'audio'; then
+                log "WARNING: User '${other_user}' also has systemd linger enabled and belongs to the 'audio' group."
+                log "WARNING: A second lingering PipeWire/WirePlumber session can compete with '${KIOSK_USER}' for audio hardware."
+            fi
+        done
+    fi
 }
 
 configure_kiosk_service() {
