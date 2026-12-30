@@ -449,6 +449,22 @@ impl AppState {
             } => {
                 self.system_ui.display_mode_rows = flatten_display_modes(&outputs);
                 if let ToolResult::Available(list) = &outputs {
+                    if !self.system_ui.display_mode_restored {
+                        self.system_ui.display_mode_restored = true;
+                        if let Some(output_name) = self.config.display.output.as_deref()
+                            && list.iter().any(|o| o.enabled && o.name == output_name)
+                        {
+                            self.system_ui.selected_display_output = Some(output_name.to_owned());
+                        }
+                        if let Some((out_name, mode_arg)) =
+                            pick_restorable_display_mode(list, &self.config.display)
+                        {
+                            self.pending_commands.push(AppCommand::ApplyDisplayMode {
+                                output: out_name,
+                                mode_arg,
+                            });
+                        }
+                    }
                     let current_valid = self
                         .system_ui
                         .selected_display_output
@@ -725,7 +741,9 @@ impl AppState {
         match modal.kind {
             DropdownKind::DisplayOutput => {
                 self.system_ui.selected_display_output = Some(chosen.value.clone());
+                self.config.display.output = Some(chosen.value.clone());
                 self.status_banner = Some(format!("Selected display {}", chosen.label));
+                self.pending_commands.push(AppCommand::SaveConfig);
                 self.clamp_settings_and_addons_focus();
             }
             DropdownKind::DisplayResolution => {
@@ -743,8 +761,11 @@ impl AppState {
                     .map(crate::system::display::DisplayMode::refresh_hz_f32);
                 if let Some(best) = output.pick_best_mode_for_resolution(w, h, preferred_hz) {
                     let mode_arg = best.mode_arg();
+                    self.config.display.output = Some(output.name.clone());
+                    self.config.display.mode = Some(mode_arg.clone());
                     self.status_banner =
                         Some(format!("Applying {} on {}...", best.label(), output.name));
+                    self.pending_commands.push(AppCommand::SaveConfig);
                     self.pending_commands.push(AppCommand::ApplyDisplayMode {
                         output: output.name,
                         mode_arg,
@@ -759,10 +780,13 @@ impl AppState {
                     return;
                 };
                 let mode_arg = format!("{}x{}@{}", cur.width, cur.height, chosen.value);
+                self.config.display.output = Some(output.name.clone());
+                self.config.display.mode = Some(mode_arg.clone());
                 self.status_banner = Some(format!(
                     "Applying {}x{} @ {} on {}...",
                     cur.width, cur.height, chosen.label, output.name
                 ));
+                self.pending_commands.push(AppCommand::SaveConfig);
                 self.pending_commands.push(AppCommand::ApplyDisplayMode {
                     output: output.name,
                     mode_arg,
@@ -2435,6 +2459,39 @@ fn first_held_button(mask: u16) -> Option<ControllerButton> {
     CANDIDATES
         .into_iter()
         .find(|&btn| (mask & ControllerLiveState::button_bit(btn)) != 0)
+}
+
+fn pick_restorable_display_mode(
+    outputs: &[crate::system::display::DisplayOutput],
+    saved: &crate::config::DisplayConfig,
+) -> Option<(String, String)> {
+    let saved_mode = saved.mode.as_deref()?.trim();
+    if saved_mode.is_empty() {
+        return None;
+    }
+
+    let output = saved
+        .output
+        .as_deref()
+        .and_then(|name| outputs.iter().find(|o| o.enabled && o.name == name))
+        .or_else(|| outputs.iter().find(|o| o.enabled))?;
+
+    if let Some(exact) = output.modes.iter().find(|m| m.mode_arg() == saved_mode) {
+        return (!exact.current).then(|| (output.name.clone(), exact.mode_arg()));
+    }
+
+    // Fallback: match WxH@Hz loosely in case driver decimal formatting changed across updates.
+    let (res, refresh_str) = saved_mode.split_once('@')?;
+    let (w_str, h_str) = res.split_once('x')?;
+    let (w, h) = (w_str.parse::<u32>().ok()?, h_str.parse::<u32>().ok()?);
+    let hz_trimmed = refresh_str.trim();
+    let hz_numeric = hz_trimmed
+        .strip_suffix("Hz")
+        .or_else(|| hz_trimmed.strip_suffix("hz"))
+        .unwrap_or(hz_trimmed);
+    let preferred_hz = hz_numeric.trim().parse::<f32>().ok();
+    let best = output.pick_best_mode_for_resolution(w, h, preferred_hz)?;
+    (!best.current).then(|| (output.name.clone(), best.mode_arg()))
 }
 
 fn flatten_display_modes(

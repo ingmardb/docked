@@ -700,6 +700,9 @@ pub struct SystemUiState {
     pub display_mode_rows: Vec<DisplayModeRow>,
     /// Currently selected display output name in `Settings -> Display & Audio`.
     pub selected_display_output: Option<String>,
+    /// Whether the persisted [`crate::config::DisplayConfig`] mode has been checked/restored
+    /// during this session (ensures we only auto-apply once after startup).
+    pub display_mode_restored: bool,
     /// Current laptop backlight percentage (`None` if no backlight device is present).
     pub brightness_percent: Option<u8>,
     /// Latest `PipeWire` audio snapshot.
@@ -746,6 +749,7 @@ impl Default for SystemUiState {
             display_outputs: ToolResult::Unavailable("Not loaded yet".to_owned()),
             display_mode_rows: Vec::new(),
             selected_display_output: None,
+            display_mode_restored: false,
             brightness_percent: None,
             audio: ToolResult::Unavailable("Not loaded yet".to_owned()),
             pending_wifi_ssid: None,

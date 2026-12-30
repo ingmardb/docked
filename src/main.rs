@@ -85,13 +85,7 @@ fn main() -> Result<()> {
     let config = match config_path.as_deref() {
         Some(path) => {
             AppConfig::migrate_legacy_config_if_needed(path);
-            AppConfig::load_from_path(path).unwrap_or_else(|err| {
-                tracing::warn!(
-                    "Failed to load config from {}, using defaults: {err}",
-                    path.display()
-                );
-                AppConfig::default()
-            })
+            AppConfig::load_from_path_with_recovery(path)
         }
         None => AppConfig::default(),
     };

@@ -868,10 +868,13 @@ fn display_dropdowns_dedupe_resolutions_and_hide_single_output_or_single_refresh
     assert!(state.dropdown_modal.is_none());
     assert_eq!(
         state.drain_commands(),
-        vec![AppCommand::ApplyDisplayMode {
-            output: "HDMI-A-1".to_owned(),
-            mode_arg: "3840x2160@60.000000".to_owned(),
-        }]
+        vec![
+            AppCommand::SaveConfig,
+            AppCommand::ApplyDisplayMode {
+                output: "HDMI-A-1".to_owned(),
+                mode_arg: "3840x2160@60.000000".to_owned(),
+            },
+        ]
     );
 }
 
@@ -2225,4 +2228,84 @@ fn discovered_mdns_host_surfaces_on_home_and_add_host_and_starts_pairing_with_wo
     let dhcp_cmds = state.drain_commands();
     assert!(dhcp_cmds.contains(&AppCommand::SaveConfig));
     assert!(dhcp_cmds.contains(&AppCommand::SyncConfig));
+}
+
+#[test]
+fn display_mode_persists_on_selection_and_restores_once_on_startup() {
+    use docked::config::DisplayConfig;
+    use docked::system::display::{DisplayMode, DisplayOutput};
+
+    let sample_outputs = vec![DisplayOutput {
+        name: "HDMI-A-1".to_owned(),
+        description: "Living Room TV".to_owned(),
+        enabled: true,
+        modes: vec![
+            DisplayMode {
+                width: 3840,
+                height: 2160,
+                refresh_hz: "60.000000".to_owned(),
+                current: true,
+            },
+            DisplayMode {
+                width: 1920,
+                height: 1080,
+                refresh_hz: "120.000000".to_owned(),
+                current: false,
+            },
+        ],
+    }];
+
+    // Startup with saved 1080p@120Hz automatically restores it once when DisplayLoaded reports 4K@60Hz.
+    let cfg = AppConfig {
+        display: DisplayConfig {
+            output: Some("HDMI-A-1".to_owned()),
+            mode: Some("1920x1080@120.000000".to_owned()),
+        },
+        ..AppConfig::default()
+    };
+    let mut state = AppState::new(cfg);
+    state.apply_system_event(SystemEvent::DisplayLoaded {
+        outputs: ToolResult::Available(sample_outputs.clone()),
+        brightness: None,
+    });
+    assert!(
+        state
+            .drain_commands()
+            .contains(&AppCommand::ApplyDisplayMode {
+                output: "HDMI-A-1".to_owned(),
+                mode_arg: "1920x1080@120.000000".to_owned(),
+            })
+    );
+
+    // Subsequent DisplayLoaded events in the same session do not re-apply.
+    state.apply_system_event(SystemEvent::DisplayLoaded {
+        outputs: ToolResult::Available(sample_outputs),
+        brightness: None,
+    });
+    assert!(
+        !state
+            .drain_commands()
+            .iter()
+            .any(|c| matches!(c, AppCommand::ApplyDisplayMode { .. }))
+    );
+
+    // Selecting a new resolution saves config.display and emits SaveConfig (idx 2: audio=0, ui_scale=1).
+    state.open_settings_category(
+        SettingsCategory::DisplayAndAudio,
+        SettingsPane::Content { index: 2 },
+    );
+    state.handle_action(NavAction::Confirm); // Open resolution dropdown (4K is idx 0, 1080p is idx 1)
+    let _ = state.drain_commands();
+    state.select_dropdown_option(1);
+    assert_eq!(state.config.display.output.as_deref(), Some("HDMI-A-1"));
+    assert_eq!(
+        state.config.display.mode.as_deref(),
+        Some("1920x1080@120.000000")
+    );
+    let cmds = state.drain_commands();
+    assert!(cmds.contains(&AppCommand::SaveConfig));
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::ApplyDisplayMode { .. }))
+    );
 }

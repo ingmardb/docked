@@ -2,8 +2,8 @@
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 static RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -160,6 +160,8 @@ pub struct LauncherApp {
     stream_suspension: Arc<StreamSuspension>,
     config_path: Option<PathBuf>,
     config_dirty: bool,
+    config_save_lock: Arc<Mutex<()>>,
+    config_save_seq: Arc<AtomicU64>,
     last_applied_perf_mode: bool,
     toast_queue: ToastQueue,
     perf_tracker: PerfStatsTracker,
@@ -236,6 +238,9 @@ impl LauncherApp {
         if check_updates {
             system.check_for_updates(false);
         }
+        if config.display.output.is_some() || config.display.mode.is_some() {
+            system.refresh_display();
+        }
         let icon_cache = IconCache::new(
             runtime_handle.clone(),
             cc.egui_ctx.clone(),
@@ -257,6 +262,8 @@ impl LauncherApp {
             stream_suspension,
             config_path,
             config_dirty: false,
+            config_save_lock: Arc::new(Mutex::new(())),
+            config_save_seq: Arc::new(AtomicU64::new(0)),
             last_applied_perf_mode: perf_mode,
             toast_queue: ToastQueue::default(),
             perf_tracker: PerfStatsTracker::default(),
@@ -274,6 +281,13 @@ impl LauncherApp {
     }
 
     fn flush_config_sync(&mut self) {
+        // Hold the save lock and bump the sequence number so any still-queued async save task
+        // cannot race with or overwrite this final snapshot (especially before `exit(75)`).
+        let _guard = self
+            .config_save_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.config_save_seq.fetch_add(1, Ordering::AcqRel);
         if !self.config_dirty {
             return;
         }
@@ -290,8 +304,17 @@ impl LauncherApp {
             return;
         };
         self.config_dirty = true;
+        let seq = self.config_save_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let save_lock = Arc::clone(&self.config_save_lock);
+        let save_seq = Arc::clone(&self.config_save_seq);
         let cfg_snapshot = self.state.config.clone();
         self.runtime_handle.spawn_blocking(move || {
+            let _guard = save_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if save_seq.load(Ordering::Acquire) != seq {
+                return;
+            }
             if let Err(err) = cfg_snapshot.save_to_path(&path) {
                 tracing::warn!("Failed to save config to {}: {err}", path.display());
             }

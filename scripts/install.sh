@@ -226,7 +226,9 @@ install_dependencies() {
         bluez
         pipewire
         pipewire-pulse
+        pipewire-alsa
         wireplumber
+        alsa-ucm-conf
         wlr-randr
         brightnessctl
         git
@@ -246,6 +248,9 @@ install_dependencies() {
         libharfbuzz0b
     )
     local optional_pkgs=(
+        alsa-utils
+        firmware-sof-signed
+        firmware-intel-sound
         mesa-va-drivers
         va-driver-all
         cec-utils

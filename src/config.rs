@@ -2856,6 +2856,18 @@ pub struct LocaleConfig {
     pub country: CountryRegion,
 }
 
+/// Preferred Wayland display output and mode persisted across restarts and updates.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DisplayConfig {
+    /// Selected `wlr-randr` output name (e.g. `"HDMI-A-1"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    /// Selected `wlr-randr --mode` argument (e.g. `"3840x2160@60.000000Hz"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
 /// User-configurable launcher settings.
 ///
 /// # Examples
@@ -2905,6 +2917,10 @@ pub struct AppConfig {
     /// Language and country/region settings.
     pub locale: LocaleConfig,
 
+    /// Preferred Wayland display output and resolution/refresh mode.
+    #[serde(default)]
+    pub display: DisplayConfig,
+
     /// Configured Moonlight/Sunshine streaming hosts.
     pub hosts: Vec<HostConfig>,
 }
@@ -2927,6 +2943,7 @@ impl Default for AppConfig {
             power: PowerConfig::default(),
             bluetooth: BluetoothConfig::default(),
             locale: LocaleConfig::default(),
+            display: DisplayConfig::default(),
             hosts: Vec::new(),
         }
     }
@@ -2954,43 +2971,35 @@ impl AppConfig {
 
     /// Performs a one-time migration from the legacy `<config_dir>/game-launcher/config.toml`
     /// path into `target_path` (`<config_dir>/docked/config.toml`) when the new file does not
-    /// exist yet, preserving existing hosts and controller profiles cleanly on upgrade.
+    /// exist yet (or is 0 bytes from an interrupted copy), preserving existing hosts and settings.
     pub fn migrate_legacy_config_if_needed(target_path: &Path) {
-        if target_path.exists() {
+        let target_is_empty = fs::metadata(target_path).is_ok_and(|meta| meta.len() == 0);
+        if target_path.exists() && !target_is_empty {
             return;
         }
         let Some(config_root) = target_path.parent().and_then(Path::parent) else {
             return;
         };
         let legacy_path = config_root.join("game-launcher").join("config.toml");
-        if !legacy_path.is_file() {
+        let Ok(legacy_bytes) = fs::read(&legacy_path) else {
+            return;
+        };
+        if legacy_bytes.is_empty() {
             return;
         }
-        if let Some(parent) = target_path.parent()
-            && let Err(err) = fs::create_dir_all(parent)
-        {
+        if let Err(err) = atomic_write_bytes(target_path, &legacy_bytes) {
             tracing::warn!(
-                "Could not create config dir {} during migration: {err}",
-                parent.display()
+                "Could not migrate legacy config {} -> {}: {err}",
+                legacy_path.display(),
+                target_path.display()
             );
             return;
         }
-        match fs::copy(&legacy_path, target_path) {
-            Ok(_) => {
-                tracing::info!(
-                    "Migrated legacy config from {} to {}",
-                    legacy_path.display(),
-                    target_path.display()
-                );
-            }
-            Err(err) => {
-                tracing::warn!(
-                    "Could not migrate legacy config {} -> {}: {err}",
-                    legacy_path.display(),
-                    target_path.display()
-                );
-            }
-        }
+        tracing::info!(
+            "Migrated legacy config from {} to {}",
+            legacy_path.display(),
+            target_path.display()
+        );
     }
 
     /// Loads an [`AppConfig`] from disk, returning [`AppConfig::default`] if the file does not
@@ -3008,17 +3017,82 @@ impl AppConfig {
         }
     }
 
-    /// Saves this [`AppConfig`] to disk as TOML, creating parent directories if necessary.
+    /// Loads an [`AppConfig`] from disk with resilient recovery so a partial write or single
+    /// invalid field after an update never silently wipes all settings:
+    /// 1. Tries parsing `path` normally.
+    /// 2. On parse error, backs up the unreadable file to `<path>.broken` (if non-empty).
+    /// 3. Falls back to `<path>.bak` if present and valid.
+    /// 4. Otherwise performs section-by-section partial TOML recovery (preserving every valid
+    ///    section and every valid `[[hosts]]` entry).
+    #[must_use]
+    pub fn load_from_path_with_recovery(path: &Path) -> Self {
+        let raw = match fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Self::default(),
+            Err(err) => {
+                tracing::warn!(
+                    "Failed to read config from {}, trying backup: {err}",
+                    path.display()
+                );
+                return load_backup_config(path).unwrap_or_default();
+            }
+        };
+
+        if raw.trim().is_empty() {
+            if let Some(backup) = load_backup_config(path) {
+                tracing::warn!("Config {} was empty; recovered from backup", path.display());
+                return backup;
+            }
+            return Self::default();
+        }
+
+        match Self::load_from_str(&raw) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                tracing::warn!(
+                    "Failed to parse config {}: {err} — attempting recovery",
+                    path.display()
+                );
+                let broken_path = sibling_suffixed_path(path, ".broken");
+                if let Err(backup_err) = atomic_write_bytes(&broken_path, raw.as_bytes()) {
+                    tracing::warn!(
+                        "Could not save broken config copy {}: {backup_err}",
+                        broken_path.display()
+                    );
+                }
+
+                if let Some(backup) = load_backup_config(path) {
+                    tracing::warn!("Recovered config from backup for {}", path.display());
+                    return backup;
+                }
+
+                let recovered = recover_partial_from_str(&raw);
+                tracing::warn!(
+                    "Recovered partial config from {} (hosts={})",
+                    path.display(),
+                    recovered.hosts.len()
+                );
+                recovered
+            }
+        }
+    }
+
+    /// Saves this [`AppConfig`] to disk atomically as TOML (`temp file -> sync_all -> rename`)
+    /// and updates a sibling `.bak` snapshot so updates or crashes can never truncate settings.
     ///
     /// # Errors
     ///
     /// Returns [`ConfigError::Serialize`] or [`ConfigError::Io`] if writing fails.
     pub fn save_to_path(&self, path: &Path) -> Result<(), ConfigError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let serialized = self.to_toml_string()?;
-        fs::write(path, serialized)?;
+        atomic_write_bytes(path, serialized.as_bytes())?;
+        let bak_path = sibling_suffixed_path(path, ".bak");
+        if let Err(err) = atomic_write_bytes(&bak_path, serialized.as_bytes()) {
+            tracing::debug!(
+                "Could not update config backup {}: {err}",
+                bak_path.display()
+            );
+        }
         Ok(())
     }
 
@@ -3063,6 +3137,118 @@ impl AppConfig {
             trimmed
         }
     }
+}
+
+fn sibling_suffixed_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().map_or_else(
+        || "config.toml".to_owned(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    name.push_str(suffix);
+    path.with_file_name(name)
+}
+
+fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    let tmp_path = path.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn load_backup_config(path: &Path) -> Option<AppConfig> {
+    let bak_path = sibling_suffixed_path(path, ".bak");
+    let content = fs::read_to_string(bak_path).ok()?;
+    if content.trim().is_empty() {
+        return None;
+    }
+    AppConfig::load_from_str(&content).ok()
+}
+
+fn deserialize_field<T: for<'de> Deserialize<'de>>(table: &toml::Table, key: &str) -> Option<T> {
+    table.get(key).cloned()?.try_into().ok()
+}
+
+fn recover_partial_from_str(raw: &str) -> AppConfig {
+    let Ok(table) = toml::from_str::<toml::Table>(raw) else {
+        return AppConfig::default();
+    };
+
+    let mut cfg = AppConfig::default();
+    if let Some(v) = deserialize_field(&table, "performance_mode") {
+        cfg.performance_mode = v;
+    }
+    if let Some(v) = deserialize_field(&table, "show_perf_stats") {
+        cfg.show_perf_stats = v;
+    }
+    if let Some(v) = deserialize_field(&table, "check_updates_on_startup") {
+        cfg.check_updates_on_startup = v;
+    }
+    if let Some(v) = deserialize_field(&table, "ui_scale") {
+        cfg.ui_scale = v;
+    }
+    if let Some(v) = deserialize_field(&table, "grid_columns") {
+        cfg.grid_columns = v;
+    }
+    if let Some(v) = deserialize_field(&table, "moonlight_bin") {
+        cfg.moonlight_bin = v;
+    }
+    if let Some(v) = deserialize_field(&table, "stream") {
+        cfg.stream = v;
+    }
+    if let Some(v) = deserialize_field(&table, "controller") {
+        cfg.controller = v;
+    }
+    if let Some(v) = deserialize_field(&table, "power") {
+        cfg.power = v;
+    }
+    if let Some(v) = deserialize_field(&table, "bluetooth") {
+        cfg.bluetooth = v;
+    }
+    if let Some(v) = deserialize_field(&table, "locale") {
+        cfg.locale = v;
+    }
+    if let Some(v) = deserialize_field(&table, "display") {
+        cfg.display = v;
+    }
+    if let Some(toml::Value::Array(items)) = table.get("hosts") {
+        cfg.hosts = items
+            .iter()
+            .filter_map(|item| item.clone().try_into::<HostConfig>().ok())
+            .collect();
+    }
+
+    if !raw.contains("auto_pair_discovery_mode") && !cfg.bluetooth.auto_pair_controllers {
+        cfg.bluetooth.auto_pair_discovery_mode = AutoPairDiscoveryMode::ManualOnly;
+    }
+    cfg
 }
 
 #[cfg(test)]
@@ -3397,5 +3583,210 @@ open_settings = "right_trigger"
             migrated.bluetooth.auto_pair_discovery_mode,
             AutoPairDiscoveryMode::ManualOnly
         );
+    }
+
+    #[test]
+    fn full_non_default_config_round_trips_atomically_with_backup() {
+        let unique = format!(
+            "docked-full-rt-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let path = dir.join("config.toml");
+
+        let mut host = HostConfig::new("h1", "Living Room PC", "192.0.2.10");
+        host.unique_id = Some("HOST-UUID-1".to_owned());
+        host.mac_address = Some("00:11:22:33:44:55".to_owned());
+        host.auto_wol_on_boot = true;
+        host.shutdown_command = Some("ssh user@192.0.2.10 \"shutdown /s /t 0\"".to_owned());
+        host.stream_override = Some(StreamSettingsOverride {
+            resolution: Some(Resolution::P4k),
+            fps: Some(FrameRate::Fps120),
+            bitrate_kbps: Some(80_000),
+            video_codec: Some(VideoCodec::Av1),
+            audio_config: Some(AudioConfig::Surround51),
+        });
+
+        let mut cfg = AppConfig {
+            performance_mode: true,
+            show_perf_stats: true,
+            check_updates_on_startup: false,
+            ui_scale: UiScale::Scale115,
+            grid_columns: 3,
+            moonlight_bin: "/usr/local/bin/moonlight".to_owned(),
+            stream: StreamSettings {
+                resolution: Resolution::P1440,
+                fps: FrameRate::Fps120,
+                bitrate_kbps: 45_000,
+                auto_bitrate: false,
+                video_codec: VideoCodec::Hevc,
+                enable_hdr: true,
+                enable_yuv444: true,
+                display_mode: DisplayMode::Fullscreen,
+                audio_config: AudioConfig::Surround71,
+                ..StreamSettings::default()
+            },
+            power: PowerConfig {
+                auto_sleep: AutoSleepTimeout::Min30,
+                screen_off: ScreenOffTimeout::Min15,
+                lid_close: LidCloseAction::Suspend,
+            },
+            bluetooth: BluetoothConfig {
+                auto_connect_controllers: true,
+                auto_pair_controllers: true,
+                auto_pair_discovery_mode: AutoPairDiscoveryMode::Periodic,
+                known_controllers: vec!["AA:BB:CC:DD:EE:11".to_owned()],
+            },
+            locale: LocaleConfig {
+                language: AppLanguage::Dutch,
+                country: CountryRegion::Netherlands,
+            },
+            display: DisplayConfig {
+                output: Some("HDMI-A-1".to_owned()),
+                mode: Some("3840x2160@60.000000".to_owned()),
+            },
+            hosts: vec![host],
+            ..AppConfig::default()
+        };
+        cfg.controller.profiles.insert(
+            "AA:BB:CC:DD:EE:11".to_owned(),
+            ControllerProfile {
+                custom_name: Some("Couch Pad".to_owned()),
+                custom_color_rgb: Some([255, 64, 128]),
+                swap_confirm_cancel: Some(true),
+                bindings: Some(ControllerBindings::default()),
+                hotkeys: Some(HotkeysConfig::default()),
+            },
+        );
+
+        cfg.save_to_path(&path).unwrap();
+        let loaded = AppConfig::load_from_path(&path).unwrap();
+        assert_eq!(loaded, cfg);
+
+        let bak_path = sibling_suffixed_path(&path, ".bak");
+        assert!(bak_path.is_file());
+        assert_eq!(AppConfig::load_from_path(&bak_path).unwrap(), cfg);
+
+        // No leftover temp files.
+        let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert_eq!(leftover_tmps.len(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_with_recovery_falls_back_to_backup_and_preserves_broken_file() {
+        let unique = format!(
+            "docked-bak-rec-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let path = dir.join("config.toml");
+
+        let cfg = AppConfig {
+            performance_mode: true,
+            display: DisplayConfig {
+                output: Some("HDMI-A-1".to_owned()),
+                mode: Some("1920x1080@60.000000".to_owned()),
+            },
+            hosts: vec![HostConfig::new("h1", "Desktop", "192.0.2.20")],
+            ..AppConfig::default()
+        };
+        cfg.save_to_path(&path).unwrap();
+
+        // Corrupt the primary file (simulating an interrupted write).
+        fs::write(&path, "performance_mode = [corrupt").unwrap();
+
+        let recovered = AppConfig::load_from_path_with_recovery(&path);
+        assert_eq!(recovered, cfg);
+        assert!(sibling_suffixed_path(&path, ".broken").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_with_recovery_preserves_valid_sections_when_one_field_is_invalid() {
+        let unique = format!(
+            "docked-partial-rec-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        let partial = r#"
+performance_mode = true
+ui_scale = "nonexistent_future_scale"
+
+[stream]
+resolution = "1440p"
+fps = "120"
+
+[display]
+output = "HDMI-A-1"
+mode = "3840x2160@60.000000"
+
+[[hosts]]
+id = "h1"
+name = "Gaming PC"
+address = "192.0.2.30"
+"#;
+        fs::write(&path, partial).unwrap();
+
+        let recovered = AppConfig::load_from_path_with_recovery(&path);
+        assert!(recovered.performance_mode);
+        assert_eq!(recovered.ui_scale, UiScale::default());
+        assert_eq!(recovered.stream.resolution, Resolution::P1440);
+        assert_eq!(recovered.stream.fps, FrameRate::Fps120);
+        assert_eq!(recovered.display.output.as_deref(), Some("HDMI-A-1"));
+        assert_eq!(
+            recovered.display.mode.as_deref(),
+            Some("3840x2160@60.000000")
+        );
+        assert_eq!(recovered.hosts.len(), 1);
+        assert_eq!(recovered.hosts[0].address, "192.0.2.30");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_legacy_config_recovers_from_empty_target_file() {
+        let unique = format!(
+            "docked-empty-mig-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let legacy = root.join("game-launcher").join("config.toml");
+        let target = root.join("docked").join("config.toml");
+
+        let legacy_cfg = AppConfig {
+            performance_mode: true,
+            hosts: vec![HostConfig::new("h1", "Legacy PC", "192.0.2.40")],
+            ..AppConfig::default()
+        };
+        legacy_cfg.save_to_path(&legacy).unwrap();
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, b"").unwrap();
+
+        AppConfig::migrate_legacy_config_if_needed(&target);
+        assert_eq!(AppConfig::load_from_path(&target).unwrap(), legacy_cfg);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
