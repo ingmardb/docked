@@ -15,6 +15,7 @@ use crate::config::{DEFAULT_MOONLIGHT_BIN, StreamSettings};
 use crate::error::MoonlightError;
 
 pub mod conf;
+pub mod discovery;
 pub mod service;
 pub mod wol;
 

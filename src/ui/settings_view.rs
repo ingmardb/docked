@@ -420,6 +420,7 @@ fn draw_content_pane(
                         ui.set_max_width(col_width);
 
                         clicked = match state.settings_sub_page {
+                            SettingsSubPage::AddHost => show_add_host_subpage(ui, state, row_ctx),
                             SettingsSubPage::HostDetail { host_index } => {
                                 show_host_detail(ui, state, host_index, row_ctx)
                             }
@@ -476,6 +477,7 @@ fn draw_content_pane(
 fn sub_page_heading(state: &AppState) -> Option<Cow<'_, str>> {
     match state.settings_sub_page {
         SettingsSubPage::None => None,
+        SettingsSubPage::AddHost => Some(Cow::Borrowed("Add Streaming PC")),
         SettingsSubPage::HostDetail { host_index } => Some(Cow::Borrowed(
             state
                 .config
@@ -640,21 +642,23 @@ fn show_streaming_pane(ui: &mut egui::Ui, state: &AppState, ctx: RowCtx) -> Opti
 
         let hit = match row {
             StreamingSettingRow::AddHost => {
-                let hit = action_row(
-                    ui,
-                    ctx,
-                    idx,
-                    "+ Add Streaming PC",
-                    "Enter host IP address or hostname to pair with Moonlight",
-                    RowTone::Normal,
-                );
+                let sub: Cow<'_, str> = if state.discovered_hosts.is_empty() {
+                    Cow::Borrowed("Choose a nearby PC automatically or enter an IP manually")
+                } else {
+                    let count = state.discovered_hosts.len();
+                    let noun = if count == 1 { "PC" } else { "PCs" };
+                    Cow::Owned(format!(
+                        "{count} nearby {noun} found on LAN • Select to add & pair or enter manually"
+                    ))
+                };
+                let hit = action_row(ui, ctx, idx, "+ Add Streaming PC", &sub, RowTone::Normal);
                 if state.config.hosts.is_empty() {
                     ui.add_space(theme::ROW_GAP);
                     empty_state_card(
                         ui,
                         EmptyIcon::Host,
                         "No Streaming PCs Paired Yet",
-                        "Select '+ Add Streaming PC' above to enter your PC's IP address or hostname.",
+                        "Select '+ Add Streaming PC' above to pick a nearby PC or enter an IP address.",
                         theme::ACCENT_FOCUS,
                     );
                 }
@@ -950,6 +954,87 @@ fn show_streaming_pane(ui: &mut egui::Ui, state: &AppState, ctx: RowCtx) -> Opti
         }
         ui.add_space(8.0);
     }
+
+    clicked
+}
+
+fn show_add_host_subpage(ui: &mut egui::Ui, state: &AppState, ctx: RowCtx) -> Option<usize> {
+    let mut clicked = None;
+
+    section_header(ui, "NEARBY PCS");
+    if state.discovered_hosts.is_empty() {
+        let (title, subtitle, accent) = if state.host_discovery_active {
+            (
+                "Searching for Nearby PCs...",
+                "Listening for Sunshine / Moonlight hosts on your local network via mDNS",
+                theme::ACCENT_FOCUS,
+            )
+        } else {
+            (
+                "No Nearby PCs Found",
+                "Ensure Sunshine or Apollo is running on the same network, or enter an IP manually below",
+                theme::TEXT_SECONDARY,
+            )
+        };
+        empty_state_card(ui, EmptyIcon::Host, title, subtitle, accent);
+        ui.add_space(10.0);
+    } else {
+        for (idx, host) in state.discovered_hosts.iter().enumerate() {
+            let subtitle = host.mac_address.as_deref().map_or_else(
+                || format!("{} • Select to add & pair", host.address),
+                |mac| format!("{} • Wake-on-LAN ready ({mac})", host.address),
+            );
+            if status_row(
+                ui,
+                ctx,
+                idx,
+                &host.hostname,
+                &subtitle,
+                Some(("ADD & PAIR", theme::ACCENT_SUCCESS)),
+                RowTone::Normal,
+            ) {
+                clicked = Some(idx);
+            }
+            ui.add_space(8.0);
+        }
+    }
+
+    let manual_idx = state.discovered_hosts.len();
+    section_header(ui, "MANUAL ENTRY");
+    if action_row(
+        ui,
+        ctx,
+        manual_idx,
+        "Enter IP Address or Hostname Manually",
+        "Type a LAN IP or hostname (for VLANs or networks where mDNS is blocked)",
+        RowTone::Normal,
+    ) {
+        clicked = Some(manual_idx);
+    }
+    ui.add_space(8.0);
+
+    let refresh_idx = manual_idx + 1;
+    section_header(ui, "DISCOVERY");
+    let refresh_sub = if state.host_discovery_active {
+        "Scanning your local network for Moonlight / Sunshine hosts..."
+    } else {
+        "Scan local network again for Moonlight / Sunshine hosts"
+    };
+    let refresh_badge = state
+        .host_discovery_active
+        .then_some(("SCANNING", theme::ACCENT_FOCUS));
+    if status_row(
+        ui,
+        ctx,
+        refresh_idx,
+        "Refresh Nearby PCs",
+        refresh_sub,
+        refresh_badge,
+        RowTone::Normal,
+    ) {
+        clicked = Some(refresh_idx);
+    }
+    ui.add_space(8.0);
 
     clicked
 }

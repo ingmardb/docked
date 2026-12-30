@@ -386,6 +386,13 @@ impl LauncherApp {
                 AppCommand::CancelPair => {
                     self.moonlight.cancel_pair();
                 }
+                AppCommand::StartHostDiscovery => {
+                    self.moonlight
+                        .start_discovery(crate::moonlight::discovery::ACTIVE_DISCOVERY_DURATION);
+                }
+                AppCommand::StopHostDiscovery => {
+                    self.moonlight.stop_discovery();
+                }
                 AppCommand::LaunchStream { host_id, app_name } => {
                     if !self.stream_suspension.is_active()
                         && let Some(host) = self.find_host(&host_id)

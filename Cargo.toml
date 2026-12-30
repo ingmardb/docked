@@ -1,6 +1,6 @@
 [package]
 name = "docked"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Lightweight, controller-first Linux TV shell and Moonlight streaming launcher"
@@ -22,6 +22,7 @@ eframe = { version = "0.38.1", default-features = false, features = [
 ] }
 gilrs = "0.11.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+mdns-sd = { version = "0.23", default-features = false, features = ["async"] }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "sync", "time", "process", "net", "io-util", "macros", "fs"] }

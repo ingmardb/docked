@@ -14,6 +14,9 @@ use crate::input::{
     Direction, NavAction,
 };
 use crate::moonlight::AppsLoadError;
+use crate::moonlight::discovery::{
+    DiscoveredHost, ReconcileOutcome, reconcile_discovered_host, upsert_discovered_host,
+};
 use crate::moonlight::service::MoonlightEvent;
 use crate::moonlight::wol::MacAddress;
 use crate::state::navigation::{
@@ -44,6 +47,8 @@ mod system_actions;
 pub enum TileKind {
     /// Built-in Moonlight streaming entry.
     Moonlight,
+    /// Nearby Moonlight / Sunshine PC discovered automatically on the LAN via `mDNS`.
+    Discovered,
     /// Empty-state setup action tile.
     Setup,
     /// Community-installed GitHub addon entry.
@@ -56,6 +61,7 @@ impl TileKind {
     pub const fn badge(self) -> &'static str {
         match self {
             Self::Moonlight => "MOONLIGHT",
+            Self::Discovered => "NEARBY PC",
             Self::Setup => "SETUP",
             Self::Addon => "ADDON",
         }
@@ -206,6 +212,16 @@ pub enum TileAction {
     },
     /// Open Settings -> Hosts & Moonlight to add a streaming host.
     OpenHostSettings,
+    /// Immediately add a nearby `mDNS`-discovered PC (auto-filling hostname, IP, `WoL` MAC) and
+    /// launch the Moonlight PIN pairing modal.
+    AddAndPairDiscovered {
+        /// Discovered host IP address.
+        address: String,
+    },
+    /// Open the Add Streaming PC sub-page (showing Nearby PCs above manual IP entry).
+    OpenAddHost,
+    /// Trigger an `mDNS` refresh for nearby Moonlight/Sunshine PCs.
+    RefreshNearbyHosts,
     /// Launch an installed GitHub addon.
     LaunchAddon {
         /// Installed addon ID.
@@ -321,6 +337,10 @@ pub enum AppCommand {
     },
     /// Terminate the active `moonlight pair` child process.
     CancelPair,
+    /// Start a bounded `mDNS` browse for nearby `_nvstream._tcp.local.` streaming PCs.
+    StartHostDiscovery,
+    /// Stop any active `mDNS` host discovery browse cleanly.
+    StopHostDiscovery,
     /// Launch `moonlight stream` for `app_name` on `host_id`.
     LaunchStream {
         /// Configured host ID.
@@ -836,6 +856,10 @@ pub struct AppState {
     pub host_apps: HashMap<String, Vec<String>>,
     /// Configured host IDs known to be unpaired with this Moonlight client.
     pub unpaired_hosts: HashSet<String>,
+    /// Nearby not-yet-added Moonlight/Sunshine hosts discovered over `mDNS`.
+    pub discovered_hosts: Vec<DiscoveredHost>,
+    /// `true` while an `mDNS` `_nvstream._tcp.local.` browse burst is actively running.
+    pub host_discovery_active: bool,
     /// Top bar system status indicators.
     pub status: SystemStatus,
     /// Metadata for the currently active connected gamepad, if any.
@@ -912,6 +936,8 @@ impl AppState {
             host_sessions: HashMap::new(),
             host_apps: HashMap::new(),
             unpaired_hosts: HashSet::new(),
+            discovered_hosts: Vec::new(),
+            host_discovery_active: false,
             status: SystemStatus::default(),
             active_gamepad: None,
             held_gamepad_buttons: 0,
@@ -1249,7 +1275,147 @@ impl AppState {
                     self.pending_commands.push(AppCommand::SyncConfig);
                 }
             }
+            MoonlightEvent::UniqueIdDiscovered { host_id, unique_id } => {
+                if let Some(host) = self.config.hosts.iter_mut().find(|h| h.id == host_id)
+                    && host.unique_id.is_none()
+                {
+                    host.unique_id = Some(unique_id.clone());
+                    self.discovered_hosts.retain(|d| {
+                        !d.unique_id
+                            .as_deref()
+                            .is_some_and(|u| u.eq_ignore_ascii_case(&unique_id))
+                    });
+                    self.pending_commands.push(AppCommand::SaveConfig);
+                    self.pending_commands.push(AppCommand::SyncConfig);
+                }
+            }
+            MoonlightEvent::DiscoveryStateChanged(active) => {
+                self.host_discovery_active = active;
+                if self.config.hosts.is_empty() {
+                    self.rebuild_tiles();
+                }
+            }
+            MoonlightEvent::HostDiscovered(discovered) => {
+                self.apply_discovered_host(discovered);
+            }
         }
+    }
+
+    fn apply_discovered_host(&mut self, discovered: DiscoveredHost) {
+        match reconcile_discovered_host(&mut self.config.hosts, &discovered) {
+            ReconcileOutcome::UpdatedExisting {
+                host_index,
+                changed,
+                ip_changed,
+            } => {
+                self.prune_discovered_matching(&discovered);
+                if changed {
+                    if ip_changed && let Some(host) = self.config.hosts.get(host_index) {
+                        self.status_banner =
+                            Some(format!("Updated IP for {} to {}", host.name, host.address));
+                    }
+                    self.rebuild_tiles();
+                    self.pending_commands.push(AppCommand::SaveConfig);
+                    self.pending_commands.push(AppCommand::SyncConfig);
+                }
+            }
+            ReconcileOutcome::NewHost => {
+                upsert_discovered_host(&mut self.discovered_hosts, discovered);
+                self.rebuild_tiles();
+                self.clamp_settings_and_addons_focus();
+            }
+        }
+    }
+
+    fn prune_discovered_matching(&mut self, target: &DiscoveredHost) {
+        self.discovered_hosts.retain(|entry| {
+            let same_uid = target.unique_id.as_deref().is_some_and(|u| {
+                entry
+                    .unique_id
+                    .as_deref()
+                    .is_some_and(|eu| eu.eq_ignore_ascii_case(u))
+            });
+            let same_addr = entry.address.eq_ignore_ascii_case(&target.address);
+            !(same_uid || same_addr)
+        });
+    }
+
+    /// Opens the `Settings -> Streaming -> Add Streaming PC` sub-page (showing Nearby PCs above
+    /// manual IP entry) and starts a bounded `mDNS` discovery scan.
+    pub fn open_add_host_screen(&mut self) {
+        if let FocusRegion::Library { index } = self.focus {
+            self.last_library_index = index;
+        }
+        let was_bt = self.is_bluetooth_manual_ui_active();
+        if was_bt {
+            self.stop_bt_scan_if_active();
+        }
+        self.clear_remap_capture_if_active();
+        self.pending_confirm = None;
+        self.settings_sub_page = SettingsSubPage::AddHost;
+        self.power_origin = PowerOrigin::Settings;
+        self.focus = FocusRegion::Settings {
+            category: SettingsCategory::Streaming,
+            pane: SettingsPane::Content { index: 0 },
+        };
+        self.pending_commands.push(AppCommand::StartHostDiscovery);
+        if was_bt {
+            self.pending_commands
+                .push(AppCommand::UpdateBluetoothContext);
+        }
+    }
+
+    /// Adds a nearby `mDNS`-discovered host (auto-filling hostname, IP, `unique_id`, and `WoL` MAC)
+    /// and immediately starts the Moonlight PIN pairing modal.
+    pub fn add_and_pair_discovered_host(&mut self, address: &str) {
+        let Some(pos) = self
+            .discovered_hosts
+            .iter()
+            .position(|d| d.address.eq_ignore_ascii_case(address))
+        else {
+            return;
+        };
+        let discovered = self.discovered_hosts.remove(pos);
+
+        let host_id = match reconcile_discovered_host(&mut self.config.hosts, &discovered) {
+            ReconcileOutcome::UpdatedExisting {
+                host_index,
+                changed,
+                ..
+            } => {
+                if changed {
+                    self.pending_commands.push(AppCommand::SaveConfig);
+                    self.pending_commands.push(AppCommand::SyncConfig);
+                }
+                self.config.hosts[host_index].id.clone()
+            }
+            ReconcileOutcome::NewHost => {
+                let id = format!("host-{}", self.next_host_seq);
+                self.next_host_seq += 1;
+                let mut host =
+                    HostConfig::new(id.clone(), discovered.hostname.clone(), discovered.address);
+                host.unique_id = discovered.unique_id;
+                host.mac_address = discovered.mac_address;
+                let host_index = self.config.hosts.len();
+                self.host_status
+                    .insert(id.clone(), HostReachability::Online);
+                self.config.hosts.push(host);
+                if self.settings_sub_page == SettingsSubPage::AddHost {
+                    self.settings_sub_page = SettingsSubPage::HostDetail { host_index };
+                    self.focus = FocusRegion::Settings {
+                        category: SettingsCategory::Streaming,
+                        pane: SettingsPane::Content { index: 0 },
+                    };
+                    self.pending_commands.push(AppCommand::StopHostDiscovery);
+                }
+                self.pending_commands.push(AppCommand::SaveConfig);
+                self.pending_commands.push(AppCommand::SyncConfig);
+                id
+            }
+        };
+
+        self.rebuild_tiles();
+        self.start_pairing_host(&host_id);
     }
 
     fn apply_host_apps_loaded(
@@ -1717,6 +1883,9 @@ impl AppState {
         if was_bt && category != SettingsCategory::ControllersAndBluetooth {
             self.stop_bt_scan_if_active();
         }
+        if self.settings_sub_page == SettingsSubPage::AddHost {
+            self.pending_commands.push(AppCommand::StopHostDiscovery);
+        }
         self.clear_remap_capture_if_active();
         self.remap_profile_id = None;
         self.remap_from_controller_detail = false;
@@ -2059,6 +2228,9 @@ impl AppState {
             .min(self.tiles.len().saturating_sub(1));
         self.last_library_index = target;
         self.focus = FocusRegion::Library { index: target };
+        if self.config.hosts.is_empty() {
+            self.pending_commands.push(AppCommand::StartHostDiscovery);
+        }
     }
 
     /// Opens the installed Moonlight apps list for `host_id` (`Home -> Moonlight -> PC`).
@@ -2163,6 +2335,16 @@ impl AppState {
                     SettingsPane::Content { index: 0 },
                 );
             }
+            TileAction::AddAndPairDiscovered { address } => {
+                self.add_and_pair_discovered_host(&address);
+            }
+            TileAction::OpenAddHost => {
+                self.open_add_host_screen();
+            }
+            TileAction::RefreshNearbyHosts => {
+                self.status_banner = Some("Scanning local network for streaming PCs...".to_owned());
+                self.pending_commands.push(AppCommand::StartHostDiscovery);
+            }
             TileAction::LaunchAddon { addon_id } => {
                 self.status_banner = Some(format!("Launching {}...", tile.title));
                 self.pending_commands
@@ -2260,6 +2442,7 @@ impl AppState {
     /// Addons, or the Top Bar.
     pub fn return_to_library(&mut self) {
         let was_bt = self.is_bluetooth_manual_ui_active();
+        let was_add_host = self.settings_sub_page == SettingsSubPage::AddHost;
         self.stop_bt_scan_if_active();
         self.clear_remap_capture_if_active();
         self.remap_profile_id = None;
@@ -2273,6 +2456,9 @@ impl AppState {
             .min(self.tiles.len().saturating_sub(1));
         self.last_library_index = clamped;
         self.focus = FocusRegion::Library { index: clamped };
+        if was_add_host {
+            self.pending_commands.push(AppCommand::StopHostDiscovery);
+        }
         if was_bt {
             self.pending_commands
                 .push(AppCommand::UpdateBluetoothContext);
@@ -2305,8 +2491,33 @@ impl AppState {
     }
 
     fn build_home_tiles(&self) -> Vec<LibraryTile> {
-        let mut tiles = Vec::with_capacity(self.installed_addons.len() + 1);
+        let extra_discovered = if self.config.hosts.is_empty() && !self.discovered_hosts.is_empty()
+        {
+            self.discovered_hosts.len() + 1
+        } else {
+            0
+        };
+        let mut tiles = Vec::with_capacity(self.installed_addons.len() + extra_discovered + 1);
         tiles.push(self.build_moonlight_app_tile());
+
+        // When no hosts are configured yet, surface discovered LAN PCs directly as selectable
+        // Add & Pair cards alongside the Add Manually button.
+        if self.config.hosts.is_empty() && !self.discovered_hosts.is_empty() {
+            for host in &self.discovered_hosts {
+                tiles.push(build_discovered_host_tile(host));
+            }
+            tiles.push(LibraryTile {
+                id: "home-add-host-manual".to_owned(),
+                title: "Add Manually".to_owned(),
+                subtitle: "Enter a streaming PC IP address or hostname".to_owned(),
+                kind: TileKind::Setup,
+                status: TileStatus::Ready,
+                accent_rgb: [102, 192, 244],
+                icon_path: None,
+                action: TileAction::OpenAddHost,
+            });
+        }
+
         for addon in &self.installed_addons {
             tiles.push(build_addon_tile(addon));
         }
@@ -2316,10 +2527,13 @@ impl AppState {
     fn build_moonlight_app_tile(&self) -> LibraryTile {
         let total = self.config.hosts.len();
         let (status, subtitle) = if total == 0 {
-            (
-                TileStatus::Ready,
-                "Game streaming • Select to add a PC".to_owned(),
-            )
+            let nearby = self.discovered_hosts.len();
+            let sub = match nearby {
+                0 => "Game streaming • Select to add a PC".to_owned(),
+                1 => "1 nearby PC found • Select to add & pair".to_owned(),
+                _ => format!("{nearby} nearby PCs found • Select to add & pair"),
+            };
+            (TileStatus::Ready, sub)
         } else {
             let mut online_count = 0_usize;
             let mut running_count = 0_usize;
@@ -2394,8 +2608,8 @@ impl AppState {
         }
     }
 
-    fn build_moonlight_hosts_tiles(&self) -> Vec<LibraryTile> {
-        if self.config.hosts.is_empty() {
+    fn build_empty_moonlight_hosts_tiles(&self) -> Vec<LibraryTile> {
+        if self.discovered_hosts.is_empty() {
             return vec![LibraryTile {
                 id: "setup-add-host".to_owned(),
                 title: "Add Streaming PC".to_owned(),
@@ -2404,8 +2618,44 @@ impl AppState {
                 status: TileStatus::Ready,
                 accent_rgb: [102, 192, 244],
                 icon_path: None,
-                action: TileAction::OpenHostSettings,
+                action: TileAction::OpenAddHost,
             }];
+        }
+
+        let mut tiles = Vec::with_capacity(self.discovered_hosts.len() + 2);
+        for host in &self.discovered_hosts {
+            tiles.push(build_discovered_host_tile(host));
+        }
+        tiles.push(LibraryTile {
+            id: "setup-add-host-manual".to_owned(),
+            title: "Add Manually".to_owned(),
+            subtitle: "Enter a streaming PC IP address or hostname manually".to_owned(),
+            kind: TileKind::Setup,
+            status: TileStatus::Ready,
+            accent_rgb: [102, 192, 244],
+            icon_path: None,
+            action: TileAction::OpenAddHost,
+        });
+        tiles.push(LibraryTile {
+            id: "setup-refresh-nearby".to_owned(),
+            title: "Refresh Nearby PCs".to_owned(),
+            subtitle: if self.host_discovery_active {
+                "Scanning local network for streaming PCs...".to_owned()
+            } else {
+                "Scan local network via mDNS (_nvstream._tcp.local.)".to_owned()
+            },
+            kind: TileKind::Setup,
+            status: TileStatus::Ready,
+            accent_rgb: [56, 189, 248],
+            icon_path: None,
+            action: TileAction::RefreshNearbyHosts,
+        });
+        tiles
+    }
+
+    fn build_moonlight_hosts_tiles(&self) -> Vec<LibraryTile> {
+        if self.config.hosts.is_empty() {
+            return self.build_empty_moonlight_hosts_tiles();
         }
 
         let mut tiles = Vec::with_capacity(self.config.hosts.len() + 1);
@@ -2477,12 +2727,12 @@ impl AppState {
         tiles.push(LibraryTile {
             id: "moonlight-add-host".to_owned(),
             title: "+ Add Streaming PC".to_owned(),
-            subtitle: "Configure another Moonlight / Sunshine PC".to_owned(),
+            subtitle: "Choose a nearby PC or enter an IP manually".to_owned(),
             kind: TileKind::Setup,
             status: TileStatus::Ready,
             accent_rgb: [102, 192, 244],
             icon_path: None,
-            action: TileAction::OpenHostSettings,
+            action: TileAction::OpenAddHost,
         });
 
         tiles
@@ -2614,6 +2864,14 @@ impl AppState {
         };
 
         match self.settings_sub_page {
+            SettingsSubPage::AddHost => {
+                self.settings_sub_page = SettingsSubPage::None;
+                self.pending_commands.push(AppCommand::StopHostDiscovery);
+                self.focus = FocusRegion::Settings {
+                    category: SettingsCategory::Streaming,
+                    pane: SettingsPane::Content { index: 0 },
+                };
+            }
             SettingsSubPage::HostDetail { host_index } => {
                 self.settings_sub_page = SettingsSubPage::None;
                 let parent_idx = (host_index + 1).min(self.config.hosts.len());
@@ -3095,7 +3353,11 @@ impl AppState {
             | TileAction::WakeHost { host_id }
             | TileAction::RefreshHost { host_id }
             | TileAction::PairHost { host_id } => Some(host_id.as_str()),
-            TileAction::OpenMoonlightHosts | TileAction::OpenHostSettings => {
+            TileAction::OpenMoonlightHosts
+            | TileAction::OpenHostSettings
+            | TileAction::OpenAddHost
+            | TileAction::AddAndPairDiscovered { .. }
+            | TileAction::RefreshNearbyHosts => {
                 self.open_settings_category(
                     SettingsCategory::Streaming,
                     SettingsPane::Content { index: 0 },
@@ -3239,6 +3501,26 @@ fn offline_host_subtitle(host: &HostConfig, reach: HostReachability) -> String {
     }
 }
 
+fn build_discovered_host_tile(host: &DiscoveredHost) -> LibraryTile {
+    let subtitle = if host.mac_address.is_some() {
+        format!("{} • Add & Pair (WoL ready)", host.address)
+    } else {
+        format!("{} • Add & Pair", host.address)
+    };
+    LibraryTile {
+        id: format!("discovered-{}", host.address),
+        title: host.hostname.clone(),
+        subtitle,
+        kind: TileKind::Discovered,
+        status: TileStatus::Online,
+        accent_rgb: [52, 211, 153],
+        icon_path: None,
+        action: TileAction::AddAndPairDiscovered {
+            address: host.address.clone(),
+        },
+    }
+}
+
 fn build_addon_tile(addon: &InstalledAddon) -> LibraryTile {
     let subtitle = if addon.manifest.author.is_empty() {
         format!("Addon • v{}", addon.manifest.version)
@@ -3274,7 +3556,7 @@ mod tests {
         state.handle_action(NavAction::Confirm);
         assert_eq!(state.library_view, LibraryView::MoonlightHosts);
         assert_eq!(state.tiles[0].kind, TileKind::Setup);
-        assert_eq!(state.tiles[0].action, TileAction::OpenHostSettings);
+        assert_eq!(state.tiles[0].action, TileAction::OpenAddHost);
     }
 
     #[test]

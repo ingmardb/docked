@@ -10,6 +10,7 @@ use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinSet;
 
 use crate::config::{AppConfig, AppLanguage, HostConfig, StreamSettings};
+use crate::moonlight::discovery::{self, DiscoveredHost};
 use crate::moonlight::wol::{
     DEFAULT_PROBE_TIMEOUT, MacAddress, discover_host_mac, fetch_serverinfo, is_host_online,
     send_magic_packet,
@@ -112,6 +113,17 @@ pub enum MoonlightEvent {
         /// Canonical uppercase MAC address (`AA:BB:CC:DD:EE:FF`).
         mac: String,
     },
+    /// Learned a saved host's stable `<uniqueid>` UUID from `/serverinfo`.
+    UniqueIdDiscovered {
+        /// Identifier of the host whose UUID was learned.
+        host_id: String,
+        /// Stable GameStream/Sunshine `<uniqueid>` string.
+        unique_id: String,
+    },
+    /// A Moonlight/Sunshine host was resolved on the LAN over `mDNS` (`_nvstream._tcp.local.`).
+    HostDiscovered(DiscoveredHost),
+    /// Local `mDNS` host discovery active state changed (`true` = scanning, `false` = stopped).
+    DiscoveryStateChanged(bool),
 }
 
 /// Shared suspension coordinator that pauses gamepad polling, background network/system pollers,
@@ -241,6 +253,7 @@ pub struct MoonlightService {
     suspension: Arc<StreamSuspension>,
     performance_mode: Arc<AtomicBool>,
     pair_cancel: Option<oneshot::Sender<()>>,
+    discovery_cancel: Option<oneshot::Sender<()>>,
 }
 
 impl MoonlightService {
@@ -267,7 +280,7 @@ impl MoonlightService {
         let poller_shutdown = Arc::new(AtomicBool::new(false));
         let performance_mode = Arc::new(AtomicBool::new(config.performance_mode));
 
-        let service = Self {
+        let mut service = Self {
             runtime: runtime.clone(),
             egui_ctx: egui_ctx.clone(),
             tx: tx.clone(),
@@ -280,6 +293,7 @@ impl MoonlightService {
             suspension: Arc::clone(&suspension),
             performance_mode: Arc::clone(&performance_mode),
             pair_cancel: None,
+            discovery_cancel: None,
         };
 
         // Resolve the Moonlight binary path off the UI thread so startup never blocks on PATH I/O.
@@ -321,7 +335,62 @@ impl MoonlightService {
             }
         }
 
+        // Run a short bounded mDNS discovery burst on startup (auto-cancels on stream start).
+        service.start_discovery(discovery::STARTUP_DISCOVERY_DURATION);
+
         service
+    }
+
+    /// Starts a bounded `mDNS` browse strictly for `_nvstream._tcp.local.`, cancelling any prior
+    /// discovery task and skipping immediately if a Moonlight stream is active.
+    pub fn start_discovery(&mut self, duration: Duration) {
+        self.stop_discovery();
+        if self.suspension.is_active() {
+            return;
+        }
+
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        self.discovery_cancel = Some(cancel_tx);
+
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let suspension = Arc::clone(&self.suspension);
+
+        send_event(
+            &tx,
+            &ctx,
+            &suspension,
+            MoonlightEvent::DiscoveryStateChanged(true),
+        );
+
+        self.runtime.spawn(async move {
+            let tx_found = tx.clone();
+            let ctx_found = ctx.clone();
+            let susp_found = Arc::clone(&suspension);
+            discovery::run_mdns_browse(duration, Arc::clone(&suspension), cancel_rx, move |host| {
+                send_event(
+                    &tx_found,
+                    &ctx_found,
+                    &susp_found,
+                    MoonlightEvent::HostDiscovered(host),
+                );
+            })
+            .await;
+
+            send_event(
+                &tx,
+                &ctx,
+                &suspension,
+                MoonlightEvent::DiscoveryStateChanged(false),
+            );
+        });
+    }
+
+    /// Stops any active `mDNS` host discovery browse cleanly.
+    pub fn stop_discovery(&mut self) {
+        if let Some(cancel_tx) = self.discovery_cancel.take() {
+            let _ = cancel_tx.send(());
+        }
     }
 
     /// Updates whether Performance Mode is active, adjusting idle host polling intervals.
@@ -511,31 +580,33 @@ impl MoonlightService {
             .await
             .map_err(|err| err.to_string());
 
-            if result.is_ok()
-                && host.mac_address.is_none()
-                && let Some(mac) = discover_host_mac(&host.address).await
-            {
-                send_event(
-                    &tx,
-                    &ctx,
-                    &suspension,
-                    MoonlightEvent::MacDiscovered {
-                        host_id: host_id.clone(),
-                        mac: mac.to_string(),
-                    },
-                );
-            }
+            let paired_ok = result.is_ok();
+            let should_discover_mac = paired_ok && host.mac_address.is_none();
 
+            // Report pairing completion immediately so the modal closes and shows "Paired"
+            // without waiting on optional /serverinfo / ARP MAC discovery timeouts.
             send_event(
                 &tx,
                 &ctx,
                 &suspension,
                 MoonlightEvent::PairFinished {
-                    host_id,
+                    host_id: host_id.clone(),
                     host_name: host.name,
                     result,
                 },
             );
+
+            if should_discover_mac && let Some(mac) = discover_host_mac(&host.address).await {
+                send_event(
+                    &tx,
+                    &ctx,
+                    &suspension,
+                    MoonlightEvent::MacDiscovered {
+                        host_id,
+                        mac: mac.to_string(),
+                    },
+                );
+            }
         });
     }
 
@@ -636,9 +707,10 @@ impl MoonlightService {
         self.rx.try_iter()
     }
 
-    /// Stops background polling and cancels any active pairing process.
+    /// Stops background polling and cancels any active pairing or discovery process.
     pub fn stop(&mut self) {
         self.cancel_pair();
+        self.stop_discovery();
         self.poller_shutdown.store(true, Ordering::Release);
         self.poller_notify.notify_one();
         self.suspension.wake_async_waiters();
@@ -725,7 +797,9 @@ async fn run_host_poller(
 
                 // Emit session status changes (`Resume` vs `Stream`) without waking UI unnecessarily.
                 let session_key = if online {
-                    server_info.map_or((0, false), |i| (i.current_game_id, i.is_busy))
+                    server_info
+                        .as_ref()
+                        .map_or((0, false), |i| (i.current_game_id, i.is_busy))
                 } else {
                     (0, false)
                 };
@@ -738,6 +812,21 @@ async fn run_host_poller(
                             host_id: host.id.clone(),
                             current_game_id: session_key.0,
                             is_busy: session_key.1,
+                        },
+                    );
+                }
+
+                if online
+                    && host.unique_id.is_none()
+                    && let Some(unique_id) = server_info.as_ref().and_then(|i| i.unique_id.clone())
+                {
+                    send_event(
+                        &tx,
+                        &ctx,
+                        &suspension,
+                        MoonlightEvent::UniqueIdDiscovered {
+                            host_id: host.id.clone(),
+                            unique_id,
                         },
                     );
                 }
@@ -755,7 +844,7 @@ async fn run_host_poller(
                     );
 
                     if online {
-                        let discovered_mac = match server_info.and_then(|i| i.mac) {
+                        let discovered_mac = match server_info.as_ref().and_then(|i| i.mac) {
                             Some(mac) => Some(mac),
                             None if host.mac_address.is_none() => {
                                 discover_host_mac(&host.address).await

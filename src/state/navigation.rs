@@ -202,6 +202,8 @@ pub enum SettingsSubPage {
     /// Showing the active category's root settings pane.
     #[default]
     None,
+    /// Add a streaming PC: lists nearby mDNS-discovered PCs above manual IP entry.
+    AddHost,
     /// Detail actions for a configured Moonlight streaming host.
     HostDetail {
         /// Zero-based index into `AppConfig::hosts`.

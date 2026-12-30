@@ -289,10 +289,16 @@ impl ToastQueue {
     }
 }
 
-/// Extracts a stable deduplication key (the prefix before `:` when present, otherwise the full text)
-/// so rapid adjustments like `"Volume: 60%"` -> `"Volume: 65%"` replace cleanly in place.
+/// Extracts a stable deduplication key so related status updates replace cleanly in place
+/// (e.g. `"Volume: 60%"` -> `"Volume: 65%"` or `"Cancelled pairing with PC"` -> `"Paired with PC"`).
 #[must_use]
 pub fn toast_dedup_key(message: &str) -> &str {
+    if message.starts_with("Paired with ")
+        || message.starts_with("Cancelled pairing with ")
+        || message.starts_with("Pairing ")
+    {
+        return "pairing";
+    }
     message
         .split_once(':')
         .map_or(message, |(prefix, _)| prefix.trim())
@@ -310,6 +316,16 @@ mod tests {
         queue.push("Volume: 65%", t0 + Duration::from_millis(50));
         assert_eq!(queue.len(), 1);
         assert_eq!(queue.entries[0].message, "Volume: 65%");
+    }
+
+    #[test]
+    fn paired_toast_replaces_cancelled_pairing_toast_immediately() {
+        let mut queue = ToastQueue::default();
+        let t0 = Instant::now();
+        queue.push("Cancelled pairing with Gaming PC", t0);
+        queue.push("Paired with Gaming PC", t0 + Duration::from_millis(100));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.entries[0].message, "Paired with Gaming PC");
     }
 
     #[test]

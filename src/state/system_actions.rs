@@ -1041,6 +1041,7 @@ impl AppState {
     #[must_use]
     pub fn settings_content_item_count(&self, category: SettingsCategory) -> usize {
         match self.settings_sub_page {
+            SettingsSubPage::AddHost => self.discovered_hosts.len() + 2,
             SettingsSubPage::HostDetail { .. } => {
                 crate::state::navigation::HostDetailItem::ALL.len()
             }
@@ -1143,6 +1144,21 @@ impl AppState {
 
     pub(super) fn activate_settings_content(&mut self, category: SettingsCategory, index: usize) {
         match self.settings_sub_page {
+            SettingsSubPage::AddHost => {
+                let nearby_count = self.discovered_hosts.len();
+                if index < nearby_count {
+                    if let Some(addr) = self.discovered_hosts.get(index).map(|d| d.address.clone())
+                    {
+                        self.add_and_pair_discovered_host(&addr);
+                    }
+                } else if index == nearby_count {
+                    self.open_osk(OskTarget::NewHostAddress);
+                } else if index == nearby_count + 1 {
+                    self.status_banner =
+                        Some("Scanning local network for streaming PCs...".to_owned());
+                    self.pending_commands.push(AppCommand::StartHostDiscovery);
+                }
+            }
             SettingsSubPage::HostDetail { host_index } => {
                 self.activate_host_detail_item(host_index, index);
             }
@@ -1243,7 +1259,13 @@ impl AppState {
         match row {
             StreamingSettingRow::AddHost => {
                 changed_stream = false;
-                self.open_osk(OskTarget::NewHostAddress);
+                self.pending_confirm = None;
+                self.settings_sub_page = SettingsSubPage::AddHost;
+                self.focus = FocusRegion::Settings {
+                    category: SettingsCategory::Streaming,
+                    pane: SettingsPane::Content { index: 0 },
+                };
+                self.pending_commands.push(AppCommand::StartHostDiscovery);
             }
             StreamingSettingRow::Host(host_index) => {
                 changed_stream = false;

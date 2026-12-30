@@ -225,7 +225,7 @@ fn cancelling_osk_preserves_existing_text() {
 fn controller_can_add_host_via_osk_and_emit_save_and_sync() {
     let mut state = AppState::default();
 
-    // Home -> Moonlight -> Add Streaming PC -> Settings -> Streaming.
+    // Home -> Moonlight -> Add Streaming PC -> Settings -> Streaming -> AddHost sub-page.
     state.handle_action(NavAction::Confirm);
     assert_eq!(state.library_view, LibraryView::MoonlightHosts);
     state.handle_action(NavAction::Confirm);
@@ -236,7 +236,14 @@ fn controller_can_add_host_via_osk_and_emit_save_and_sync() {
             pane: SettingsPane::Content { index: 0 },
         }
     );
+    assert_eq!(state.settings_sub_page, SettingsSubPage::AddHost);
+    assert!(
+        state
+            .drain_commands()
+            .contains(&AppCommand::StartHostDiscovery)
+    );
 
+    // With no discovered hosts yet, row 0 is "Enter IP Address or Hostname Manually".
     state.handle_action(NavAction::Confirm);
     assert!(state.osk.is_some());
 
@@ -2133,4 +2140,89 @@ fn auto_pair_discovery_mode_steps_cleanly_in_controllers_and_bluetooth() {
     let cmds = state.drain_commands();
     assert!(cmds.contains(&AppCommand::SaveConfig));
     assert!(cmds.contains(&AppCommand::UpdateBluetoothContext));
+}
+
+#[test]
+fn discovered_mdns_host_surfaces_on_home_and_add_host_and_starts_pairing_with_wol_mac() {
+    use docked::moonlight::discovery::DiscoveredHost;
+    use docked::state::TileKind;
+
+    let mut state = AppState::default();
+
+    let discovered = DiscoveredHost {
+        hostname: "LivingRoomPC".to_owned(),
+        address: "192.0.2.55".to_owned(),
+        port: 47989,
+        unique_id: Some("UUID-LIVINGROOM-1".to_owned()),
+        mac_address: Some("AA:BB:CC:DD:EE:55".to_owned()),
+    };
+    state.apply_moonlight_event(MoonlightEvent::HostDiscovered(discovered));
+
+    // When no hosts are configured yet, Home shows Moonlight + the discovered PC card + Add Manually.
+    assert!(
+        state
+            .tiles
+            .iter()
+            .any(|t| t.kind == TileKind::Discovered && t.title == "LivingRoomPC"),
+        "expected discovered PC card on empty Home, got: {:?}",
+        state.tiles
+    );
+    assert!(
+        state.tiles.iter().any(|t| t.title == "Add Manually"),
+        "expected Add Manually fallback card on Home"
+    );
+
+    // Open Add Host screen -> Nearby PCs is row 0 -> selecting it adds host and opens PIN pairing.
+    state.open_add_host_screen();
+    assert_eq!(state.settings_sub_page, SettingsSubPage::AddHost);
+    assert_eq!(
+        state.focus,
+        FocusRegion::Settings {
+            category: SettingsCategory::Streaming,
+            pane: SettingsPane::Content { index: 0 },
+        }
+    );
+    let _ = state.drain_commands();
+
+    state.handle_action(NavAction::Confirm);
+    assert_eq!(state.config.hosts.len(), 1);
+    assert_eq!(state.config.hosts[0].name, "LivingRoomPC");
+    assert_eq!(state.config.hosts[0].address, "192.0.2.55");
+    assert_eq!(
+        state.config.hosts[0].unique_id.as_deref(),
+        Some("UUID-LIVINGROOM-1")
+    );
+    assert_eq!(
+        state.config.hosts[0].mac_address.as_deref(),
+        Some("AA:BB:CC:DD:EE:55")
+    );
+    assert_eq!(state.discovered_hosts, Vec::<DiscoveredHost>::new());
+    assert!(state.pairing_modal.is_some());
+
+    let cmds = state.drain_commands();
+    assert!(cmds.contains(&AppCommand::SaveConfig));
+    assert!(cmds.contains(&AppCommand::SyncConfig));
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::StartPair { host_id, .. } if host_id == &state.config.hosts[0].id))
+    );
+
+    // Later DHCP IP change for the same unique_id updates the saved host without duplicating or erasing MAC.
+    state.apply_moonlight_event(MoonlightEvent::HostDiscovered(DiscoveredHost {
+        hostname: "LivingRoomPC".to_owned(),
+        address: "192.0.2.99".to_owned(),
+        port: 47989,
+        unique_id: Some("UUID-LIVINGROOM-1".to_owned()),
+        mac_address: None,
+    }));
+    assert_eq!(state.config.hosts.len(), 1);
+    assert_eq!(state.config.hosts[0].address, "192.0.2.99");
+    assert_eq!(
+        state.config.hosts[0].mac_address.as_deref(),
+        Some("AA:BB:CC:DD:EE:55")
+    );
+    assert_eq!(state.discovered_hosts, Vec::<DiscoveredHost>::new());
+    let dhcp_cmds = state.drain_commands();
+    assert!(dhcp_cmds.contains(&AppCommand::SaveConfig));
+    assert!(dhcp_cmds.contains(&AppCommand::SyncConfig));
 }

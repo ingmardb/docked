@@ -162,20 +162,26 @@ pub fn parse_serverinfo_mac(xml: &str) -> Option<MacAddress> {
 }
 
 /// Snapshot parsed from a Moonlight/Sunshine/Apollo `/serverinfo` XML response.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ServerInfoSnapshot {
     /// Non-zero host Ethernet MAC address, if reported.
     pub mac: Option<MacAddress>,
+    /// Stable server `<uniqueid>` UUID, if reported.
+    pub unique_id: Option<String>,
     /// Currently running GameStream/Sunshine application ID (`0` when idle).
     pub current_game_id: u32,
     /// `true` when the host reports a running/busy session (`SERVER_BUSY` or `currentgame != 0`).
     pub is_busy: bool,
 }
 
-/// Parses MAC address, `<currentgame>`, and `<state>` from a `/serverinfo` XML body.
+/// Parses MAC address, `<uniqueid>`, `<currentgame>`, and `<state>` from a `/serverinfo` XML body.
 #[must_use]
 pub fn parse_serverinfo(xml: &str) -> ServerInfoSnapshot {
     let mac = parse_serverinfo_mac(xml);
+    let unique_id = extract_xml_tag(xml, "uniqueid")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let current_game_id = extract_xml_tag(xml, "currentgame")
         .and_then(|v| v.trim().parse::<u32>().ok())
         .unwrap_or(0);
@@ -183,12 +189,13 @@ pub fn parse_serverinfo(xml: &str) -> ServerInfoSnapshot {
         .is_some_and(|s| s.trim().to_ascii_uppercase().ends_with("SERVER_BUSY"));
     ServerInfoSnapshot {
         mac,
+        unique_id,
         current_game_id,
         is_busy: current_game_id != 0 || state_busy,
     }
 }
 
-fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+pub(crate) fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     let start = xml.find(&open)? + open.len();
@@ -298,7 +305,7 @@ async fn resolve_ipv4(address: &str) -> Option<Ipv4Addr> {
     None
 }
 
-async fn lookup_os_arp_mac(ip: Ipv4Addr) -> Option<MacAddress> {
+pub(crate) async fn lookup_os_arp_mac(ip: Ipv4Addr) -> Option<MacAddress> {
     #[cfg(target_os = "linux")]
     {
         let content = tokio::fs::read_to_string("/proc/net/arp").await.ok()?;

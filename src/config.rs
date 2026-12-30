@@ -865,6 +865,10 @@ pub struct HostConfig {
     pub name: String,
     /// IP address or hostname.
     pub address: String,
+    /// Stable GameStream/Sunshine `<uniqueid>` UUID learned from `/serverinfo` (used to
+    /// deduplicate mDNS discoveries and auto-update stored IPs across DHCP changes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unique_id: Option<String>,
     /// Optional MAC address for Wake-on-LAN (`AA:BB:CC:DD:EE:FF` or `AA-BB-CC-DD-EE-FF`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mac_address: Option<String>,
@@ -888,6 +892,7 @@ impl HostConfig {
             id: id.into(),
             name: name.into(),
             address: address.into(),
+            unique_id: None,
             mac_address: None,
             auto_wol_on_boot: false,
             shutdown_command: None,

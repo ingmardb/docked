@@ -234,8 +234,9 @@ pub(crate) fn show(
     } else {
         None
     };
-    let is_empty_hosts_hero =
-        state.library_view == LibraryView::MoonlightHosts && state.config.hosts.is_empty();
+    let is_empty_hosts_hero = state.library_view == LibraryView::MoonlightHosts
+        && state.config.hosts.is_empty()
+        && state.discovered_hosts.is_empty();
     let focused_tile = match state.focus {
         FocusRegion::Library { index } => state.tiles.get(index),
         _ => None,
@@ -353,7 +354,12 @@ pub(crate) fn show(
 
             if is_empty_hosts_hero {
                 computed_cols = 1;
-                if draw_first_run_hero(ui, focused_index == Some(0), active_glyphs) {
+                if draw_first_run_hero(
+                    ui,
+                    focused_index == Some(0),
+                    state.host_discovery_active,
+                    active_glyphs,
+                ) {
                     clicked_tile = Some(0);
                 }
                 return;
@@ -475,6 +481,7 @@ fn draw_back_breadcrumb(
 fn draw_first_run_hero(
     ui: &mut egui::Ui,
     cta_focused: bool,
+    discovering: bool,
     active_glyphs: ButtonGlyphs<'_>,
 ) -> bool {
     let mut activated = false;
@@ -506,6 +513,16 @@ fn draw_first_run_hero(
                         .size(15.5)
                         .color(theme::TEXT_SECONDARY),
                     );
+                    if discovering {
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(
+                                "Searching local network for nearby streaming PCs...",
+                            )
+                            .size(theme::FONT_SMALL)
+                            .color(theme::ACCENT_FOCUS),
+                        );
+                    }
                     ui.add_space(24.0);
 
                     let (fill, fg, stroke) = if cta_focused {
@@ -856,6 +873,9 @@ fn draw_tile_action_prompt(
         TileAction::RefreshHost { .. } => ("Refresh", Some("PC Settings")),
         TileAction::PairHost { .. } => ("Pair PC", Some("PC Settings")),
         TileAction::OpenHostSettings => ("Add PC", None),
+        TileAction::AddAndPairDiscovered { .. } => ("Add & Pair", None),
+        TileAction::OpenAddHost => ("Add Manually", None),
+        TileAction::RefreshNearbyHosts => ("Refresh", None),
         TileAction::LaunchAddon { .. } => ("Launch", Some("Manage")),
     };
 
@@ -898,6 +918,9 @@ fn library_tile_footer_hint(tile: Option<&LibraryTile>) -> (&'static str, Option
             TileAction::PairHost { .. } => ("Pair PC", Some("PC Settings")),
             TileAction::LaunchAddon { .. } => ("Launch", Some("Manage")),
             TileAction::OpenHostSettings => ("Add PC", None),
+            TileAction::AddAndPairDiscovered { .. } => ("Add & Pair", None),
+            TileAction::OpenAddHost => ("Add Manually", None),
+            TileAction::RefreshNearbyHosts => ("Refresh", None),
         },
         None => ("Select", None),
     }
