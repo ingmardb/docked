@@ -175,6 +175,71 @@ pub fn scale_channel(value: u8, max_brightness: u8) -> u8 {
     out
 }
 
+/// Tracks stable zero-based player slots (`0` = Player 1, `1` = Player 2, ...) across hardware
+/// scans so connecting a new controller (even one with a lexicographically smaller MAC address)
+/// never steals Player 1 from an already-connected controller.
+#[derive(Debug, Default, Clone)]
+pub struct PlayerSlotTracker {
+    assigned: HashMap<String, usize>,
+}
+
+impl PlayerSlotTracker {
+    /// Updates slot assignments for `controllers`, keeping already-connected controllers pinned
+    /// to their existing player slots, freeing disconnected slots, assigning lowest unused slots
+    /// to newly connected controllers (ordered by Linux HID bus sequence when available), and
+    /// sorting `controllers` by ascending `player_slot`.
+    pub fn assign_slots(
+        &mut self,
+        controllers: &mut [ControllerHwInfo],
+        hid_order: &HashMap<String, u32>,
+        config: &ControllerConfig,
+    ) {
+        let present: std::collections::HashSet<String> =
+            controllers.iter().map(|c| c.id.clone()).collect();
+        self.assigned.retain(|id, _| present.contains(id));
+
+        let mut used_slots: std::collections::HashSet<usize> =
+            self.assigned.values().copied().collect();
+
+        // Collect indices of newly connected controllers and order them by kernel HID instance
+        // number (monotonically increasing per connection) before falling back to ID.
+        let mut new_indices: Vec<usize> = controllers
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !self.assigned.contains_key(&c.id))
+            .map(|(idx, _)| idx)
+            .collect();
+        new_indices.sort_by(|&a, &b| {
+            let ca = &controllers[a];
+            let cb = &controllers[b];
+            let ha = hid_order.get(&ca.id).copied().unwrap_or(u32::MAX);
+            let hb = hid_order.get(&cb.id).copied().unwrap_or(u32::MAX);
+            ha.cmp(&hb).then_with(|| ca.id.cmp(&cb.id))
+        });
+
+        for idx in new_indices {
+            let mut slot = 0_usize;
+            while used_slots.contains(&slot) {
+                slot += 1;
+            }
+            used_slots.insert(slot);
+            self.assigned.insert(controllers[idx].id.clone(), slot);
+        }
+
+        for ctrl in controllers.iter_mut() {
+            let slot = self.assigned.get(&ctrl.id).copied().unwrap_or(0);
+            ctrl.player_slot = slot;
+            if ctrl.supports_led {
+                let profile_key = ctrl.mac.as_deref().unwrap_or(ctrl.id.as_str());
+                ctrl.current_color_rgb =
+                    Some(config.effective_lightbar_color(Some(profile_key), slot));
+            }
+        }
+
+        controllers.sort_by_key(|c| c.player_slot);
+    }
+}
+
 /// Scans `power_supply_dir` and `leds_dir` (normally `/sys/class/power_supply` and
 /// `/sys/class/leds`) and returns connected controller hardware snapshots sorted deterministically
 /// into player slots `0, 1, 2, ...`.
@@ -184,8 +249,22 @@ pub fn scan_controller_hardware(
     leds_dir: &Path,
     config: &ControllerConfig,
 ) -> Vec<ControllerHwInfo> {
+    let mut tracker = PlayerSlotTracker::default();
+    scan_controller_hardware_with_slots(power_supply_dir, leds_dir, config, &mut tracker)
+}
+
+/// Scans `power_supply_dir` and `leds_dir` while preserving existing player slot assignments in
+/// `slot_tracker` so newly connected controllers never reorder Player 1 / Player 2.
+#[must_use]
+pub fn scan_controller_hardware_with_slots(
+    power_supply_dir: &Path,
+    leds_dir: &Path,
+    config: &ControllerConfig,
+    slot_tracker: &mut PlayerSlotTracker,
+) -> Vec<ControllerHwInfo> {
     let mut by_id: BTreeMap<String, ControllerHwInfo> = BTreeMap::new();
     let mut hid_key_to_id: HashMap<String, String> = HashMap::new();
+    let mut hid_order: HashMap<String, u32> = HashMap::new();
 
     // 1. Discover controller batteries from `/sys/class/power_supply/*`.
     if let Ok(entries) = std::fs::read_dir(power_supply_dir) {
@@ -216,6 +295,7 @@ pub fn scan_controller_hardware(
             let charging = status.eq_ignore_ascii_case("Charging");
 
             if let Some(hid_key) = ancestor.hid_key {
+                record_hid_order(&mut hid_order, &id, parse_hid_instance_number(&hid_key));
                 hid_key_to_id.insert(hid_key, id.clone());
             }
 
@@ -239,6 +319,7 @@ pub fn scan_controller_hardware(
     // 2. Discover DualSense / DualShock RGB LEDs from `/sys/class/leds/*`.
     let discovered_leds = discover_controller_leds(leds_dir);
     for led in discovered_leds {
+        let led_hid_seq = led.hid_key.as_deref().and_then(parse_hid_instance_number);
         // Prefer joining by MAC address first, then by shared parent HID device directory
         // (crucial for USB DualSense or kernels where `device/device/uevent` holds the HID node).
         let matched_key = led
@@ -256,6 +337,7 @@ pub fn scan_controller_hardware(
         if let Some(key) = matched_key
             && let Some(existing) = by_id.get_mut(&key)
         {
+            record_hid_order(&mut hid_order, &key, led_hid_seq);
             existing.supports_led = true;
             existing.led_target = Some(led.target);
             if existing.mac.is_none() {
@@ -263,6 +345,7 @@ pub fn scan_controller_hardware(
             }
         } else {
             let key = led.mac.clone().or(led.hid_key).unwrap_or(led.fallback_id);
+            record_hid_order(&mut hid_order, &key, led_hid_seq);
             by_id.insert(
                 key.clone(),
                 ControllerHwInfo {
@@ -280,34 +363,40 @@ pub fn scan_controller_hardware(
         }
     }
 
-    // 3. Assign deterministic player slots and resolve target colors (remembered custom or auto).
+    // 3. Assign stable connection-ordered player slots and resolve target lightbar colors.
     let mut controllers: Vec<ControllerHwInfo> = by_id.into_values().collect();
-    for (slot, ctrl) in controllers.iter_mut().enumerate() {
-        ctrl.player_slot = slot;
-        if ctrl.supports_led {
-            let profile_key = ctrl.mac.as_deref().unwrap_or(ctrl.id.as_str());
-            ctrl.current_color_rgb = Some(config.effective_lightbar_color(Some(profile_key), slot));
-        }
-    }
+    slot_tracker.assign_slots(&mut controllers, &hid_order, config);
     controllers
+}
+
+/// Scans `/sys/class/power_supply` and `/sys/class/leds` on Linux using `slot_tracker` to keep
+/// player slot assignments stable across hotplugs (empty on other platforms).
+#[must_use]
+pub fn scan_system_controllers_with_slots(
+    config: &ControllerConfig,
+    slot_tracker: &mut PlayerSlotTracker,
+) -> Vec<ControllerHwInfo> {
+    #[cfg(target_os = "linux")]
+    {
+        scan_controller_hardware_with_slots(
+            Path::new("/sys/class/power_supply"),
+            Path::new("/sys/class/leds"),
+            config,
+            slot_tracker,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (config, slot_tracker);
+        Vec::new()
+    }
 }
 
 /// Scans `/sys/class/power_supply` and `/sys/class/leds` on Linux (empty on other platforms).
 #[must_use]
 pub fn scan_system_controllers(config: &ControllerConfig) -> Vec<ControllerHwInfo> {
-    #[cfg(target_os = "linux")]
-    {
-        scan_controller_hardware(
-            Path::new("/sys/class/power_supply"),
-            Path::new("/sys/class/leds"),
-            config,
-        )
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = config;
-        Vec::new()
-    }
+    let mut tracker = PlayerSlotTracker::default();
+    scan_system_controllers_with_slots(config, &mut tracker)
 }
 
 /// Resolves a stable per-controller profile key (normalized uppercase MAC address, HID bus key,
@@ -539,6 +628,20 @@ fn extract_hid_bus_key(path: &Path) -> Option<String> {
         }
     }
     None
+}
+
+fn record_hid_order(hid_order: &mut HashMap<String, u32>, key: &str, seq: Option<u32>) {
+    if let Some(seq) = seq {
+        hid_order
+            .entry(key.to_owned())
+            .and_modify(|cur| *cur = (*cur).min(seq))
+            .or_insert(seq);
+    }
+}
+
+fn parse_hid_instance_number(hid_key: &str) -> Option<u32> {
+    let (_, suffix) = hid_key.split_once('.')?;
+    u32::from_str_radix(suffix, 16).ok()
 }
 
 fn looks_like_hid_bus_id(name: &str) -> bool {
@@ -983,5 +1086,56 @@ mod tests {
             "255"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn player_slot_tracker_keeps_player1_pinned_when_second_dualsense_has_smaller_mac() {
+        let cfg = ControllerConfig::default();
+        let mut tracker = PlayerSlotTracker::default();
+        let make_pad = |mac: &str| ControllerHwInfo {
+            id: mac.to_owned(),
+            mac: Some(mac.to_owned()),
+            name: "DualSense Wireless Controller".to_owned(),
+            battery_percent: Some(90),
+            charging: false,
+            player_slot: 0,
+            current_color_rgb: None,
+            supports_led: true,
+            led_target: None,
+        };
+
+        // First DualSense connects with a lexicographically larger MAC -> Player 1 (slot 0, Blue).
+        let mut scan1 = vec![make_pad("D0:BC:C1:AA:BB:01")];
+        tracker.assign_slots(&mut scan1, &HashMap::new(), &cfg);
+        assert_eq!(scan1[0].id, "D0:BC:C1:AA:BB:01");
+        assert_eq!(scan1[0].player_slot, 0);
+
+        // Second DualSense connects with a lexicographically SMALLER MAC -> MUST NOT steal Player 1!
+        let mut scan2 = vec![make_pad("4C:B9:9B:00:11:02"), make_pad("D0:BC:C1:AA:BB:01")];
+        tracker.assign_slots(&mut scan2, &HashMap::new(), &cfg);
+        assert_eq!(scan2[0].id, "D0:BC:C1:AA:BB:01");
+        assert_eq!(scan2[0].player_slot, 0);
+        assert_eq!(scan2[1].id, "4C:B9:9B:00:11:02");
+        assert_eq!(scan2[1].player_slot, 1);
+
+        // If Player 1 disconnects, Player 2 stays on slot 1 while connected; a newly connecting
+        // third controller receives the freed slot 0.
+        let mut scan3 = vec![make_pad("4C:B9:9B:00:11:02")];
+        tracker.assign_slots(&mut scan3, &HashMap::new(), &cfg);
+        assert_eq!(scan3[0].id, "4C:B9:9B:00:11:02");
+        assert_eq!(scan3[0].player_slot, 1);
+
+        // Boot-time simultaneous discovery breaks ties by kernel HID instance number (.0001 < .0002).
+        let mut boot_tracker = PlayerSlotTracker::default();
+        let mut boot_scan = vec![make_pad("4C:B9:9B:00:11:02"), make_pad("D0:BC:C1:AA:BB:01")];
+        let hid_order = HashMap::from([
+            ("D0:BC:C1:AA:BB:01".to_owned(), 1_u32),
+            ("4C:B9:9B:00:11:02".to_owned(), 2_u32),
+        ]);
+        boot_tracker.assign_slots(&mut boot_scan, &hid_order, &cfg);
+        assert_eq!(boot_scan[0].id, "D0:BC:C1:AA:BB:01");
+        assert_eq!(boot_scan[0].player_slot, 0);
+        assert_eq!(boot_scan[1].id, "4C:B9:9B:00:11:02");
+        assert_eq!(boot_scan[1].player_slot, 1);
     }
 }

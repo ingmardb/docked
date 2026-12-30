@@ -1809,6 +1809,51 @@ pub fn step_controller_color(current: Option<[u8; 3]>, forward: bool) -> Option<
     }
 }
 
+/// Controls whether a secondary controller (Player 2, Player 3, ...) may navigate the Docked UI.
+/// Player 1 (or the sole connected controller) can always control the interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ControllerUiControlMode {
+    /// Only allowed when acting as Player 1 / sole connected controller (default).
+    #[default]
+    Off,
+    /// Temporarily allowed for the current session only (not persisted; resets on disconnect/restart).
+    ForThisSession,
+    /// Always allowed to control the interface (saved to `config.toml` by controller MAC/ID).
+    Always,
+}
+
+impl ControllerUiControlMode {
+    /// Advances to the next UI control permission mode.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Off => Self::ForThisSession,
+            Self::ForThisSession => Self::Always,
+            Self::Always => Self::Off,
+        }
+    }
+
+    /// Moves to the previous UI control permission mode.
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Off => Self::Always,
+            Self::ForThisSession => Self::Off,
+            Self::Always => Self::ForThisSession,
+        }
+    }
+
+    /// Concise label shown in `Settings -> Controllers & Bluetooth -> Controller Detail`.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::ForThisSession => "For This Session",
+            Self::Always => "Always",
+        }
+    }
+}
+
 /// Per-controller persistent profile keyed by normalized uppercase MAC address (or device ID).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -1821,6 +1866,10 @@ pub struct ControllerProfile {
     /// Optional per-controller Confirm/Back swap override. When `None`, inherits the global
     /// `ControllerConfig::swap_confirm_cancel` setting.
     pub swap_confirm_cancel: Option<bool>,
+    /// When `true`, allows this controller to navigate the Docked interface even when connected
+    /// as Player 2 / Player 3+ (saved across sessions by MAC/ID).
+    #[serde(default)]
+    pub ui_control_always: bool,
     /// Optional per-controller primary button bindings. When `None`, inherits global bindings.
     pub bindings: Option<ControllerBindings>,
     /// Optional per-controller multi-binding hotkeys. When `None`, inherits global hotkeys.
@@ -1834,10 +1883,13 @@ impl ControllerProfile {
         self.swap_confirm_cancel.is_some() || self.bindings.is_some() || self.hotkeys.is_some()
     }
 
-    /// Returns `true` when no custom name, color, or mapping overrides are stored.
+    /// Returns `true` when no custom name, color, UI-control flag, or mapping overrides are stored.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.custom_name.is_none() && self.custom_color_rgb.is_none() && !self.has_custom_mappings()
+        self.custom_name.is_none()
+            && self.custom_color_rgb.is_none()
+            && !self.ui_control_always
+            && !self.has_custom_mappings()
     }
 }
 
@@ -1941,6 +1993,35 @@ impl ControllerConfig {
         if entry.is_empty() {
             self.profiles.remove(&key);
         }
+    }
+
+    /// Returns whether `mac` is permanently allowed to control the UI as Player 2+.
+    #[must_use]
+    pub fn ui_control_always(&self, mac: &str) -> bool {
+        self.profile(mac).is_some_and(|p| p.ui_control_always)
+    }
+
+    /// Sets or clears persistent UI control permission (`Always`) for `mac`, returning `true`
+    /// when the stored configuration changed.
+    pub fn set_ui_control_always(&mut self, mac: &str, always: bool) -> bool {
+        let key = mac.trim().to_ascii_uppercase();
+        if key.is_empty() {
+            return false;
+        }
+        let prev = self.ui_control_always(&key);
+        if prev == always {
+            return false;
+        }
+        if always {
+            let entry = self.profiles.entry(key).or_default();
+            entry.ui_control_always = true;
+        } else if let Some(entry) = self.profiles.get_mut(&key) {
+            entry.ui_control_always = false;
+            if entry.is_empty() {
+                self.profiles.remove(&key);
+            }
+        }
+        true
     }
 
     /// Clears the custom name, remembered color, and custom mappings for `mac`.
@@ -3657,6 +3738,7 @@ open_settings = "right_trigger"
                 custom_name: Some("Couch Pad".to_owned()),
                 custom_color_rgb: Some([255, 64, 128]),
                 swap_confirm_cancel: Some(true),
+                ui_control_always: true,
                 bindings: Some(ControllerBindings::default()),
                 hotkeys: Some(HotkeysConfig::default()),
             },

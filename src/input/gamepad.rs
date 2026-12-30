@@ -1,6 +1,8 @@
 //! Background `gilrs` gamepad polling thread with Bluetooth hotplug detection, controller
-//! auto-detection, live tester telemetry, and UI wakeups.
+//! auto-detection, per-gamepad input state, `DualShock` 4 Linux mapping fallbacks, live tester
+//! telemetry, and UI wakeups.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -8,18 +10,29 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use gilrs::{Axis, Button, Event, EventType, GamepadId, Gilrs};
+use gilrs::{Axis, Button, Event, EventType, GamepadId, Gilrs, GilrsBuilder};
 
 use crate::config::ControllerButton;
 use crate::input::{
     ActiveGamepadInfo, ControllerLiveState, Direction, DirectionalRepeater, GamepadEvent,
-    RIGHT_STICK_SCROLL_DEADZONE, SONY_VENDOR_ID, StickState, TriggerDebounce,
+    GamepadInputSource, RIGHT_STICK_SCROLL_DEADZONE, SONY_VENDOR_ID, StickState, TriggerDebounce,
     detect_controller_model, detect_controller_type,
 };
 use crate::moonlight::service::StreamSuspension;
 
 const IDLE_POLL_TIMEOUT: Duration = Duration::from_millis(250);
 const MIN_REPEAT_POLL_TIMEOUT: Duration = Duration::from_millis(16);
+
+/// Additional Linux `hid-playstation` SDL2 mappings missing from `gilrs 0.11.2`'s bundled
+/// `gamecontrollerdb.txt` (notably Bluetooth `DualShock` 4 v1/v2 with kernel `version=0x8111`
+/// and `DualSense` Edge).
+const EXTRA_LINUX_MAPPINGS: &str = "\
+050000004c050000c405000011810000,PS4 Controller,a:b0,b:b1,back:b8,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b10,leftshoulder:b4,leftstick:b11,lefttrigger:a2,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b12,righttrigger:a5,rightx:a3,righty:a4,start:b9,x:b3,y:b2,platform:Linux,\n\
+050000004c050000cc09000011810000,PS4 Controller,a:b0,b:b1,back:b8,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b10,leftshoulder:b4,leftstick:b11,lefttrigger:a2,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b12,righttrigger:a5,rightx:a3,righty:a4,start:b9,x:b3,y:b2,platform:Linux,\n\
+050000004c050000a00b000011810000,PS4 Controller,a:b0,b:b1,back:b8,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b10,leftshoulder:b4,leftstick:b11,lefttrigger:a2,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b12,righttrigger:a5,rightx:a3,righty:a4,start:b9,x:b3,y:b2,platform:Linux,\n\
+050000004c050000f20d000000810000,PS5 DualSense Edge,a:b0,b:b1,back:b8,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b10,leftshoulder:b4,leftstick:b11,lefttrigger:a2,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b12,righttrigger:a5,rightx:a3,righty:a4,start:b9,x:b3,y:b2,platform:Linux,\n\
+050000004c050000f20d000011810000,PS5 DualSense Edge,a:b0,b:b1,back:b8,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b10,leftshoulder:b4,leftstick:b11,lefttrigger:a2,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b12,righttrigger:a5,rightx:a3,righty:a4,start:b9,x:b3,y:b2,platform:Linux,\n\
+030000004c050000f20d000011810000,PS5 DualSense Edge,a:b0,b:b1,back:b8,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b10,leftshoulder:b4,leftstick:b11,lefttrigger:a2,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b12,righttrigger:a5,rightx:a3,righty:a4,start:b9,x:b3,y:b2,platform:Linux,\n";
 
 /// Owns the background `gilrs` polling thread and exposes non-blocking event draining.
 pub struct GamepadListener {
@@ -101,17 +114,76 @@ impl Drop for GamepadListener {
     }
 }
 
-struct LoopState {
+struct PerGamepadState {
+    info: ActiveGamepadInfo,
     stick: StickState,
     triggers: TriggerDebounce,
     repeater: DirectionalRepeater,
     dpad_dir: Option<Direction>,
+    dpad_axis_x: f32,
+    dpad_axis_y: f32,
     right_stick_scroll: f32,
-    active_id: Option<GamepadId>,
-    last_info: Option<ActiveGamepadInfo>,
+}
+
+impl PerGamepadState {
+    fn new(info: ActiveGamepadInfo) -> Self {
+        Self {
+            info,
+            stick: StickState::default(),
+            triggers: TriggerDebounce::default(),
+            repeater: DirectionalRepeater::default(),
+            dpad_dir: None,
+            dpad_axis_x: 0.0,
+            dpad_axis_y: 0.0,
+            right_stick_scroll: 0.0,
+        }
+    }
+
+    fn reset_inputs(&mut self, now: Instant) {
+        self.stick = StickState::default();
+        self.triggers.reset();
+        self.dpad_dir = None;
+        self.dpad_axis_x = 0.0;
+        self.dpad_axis_y = 0.0;
+        self.right_stick_scroll = 0.0;
+        let _ = self.repeater.set_direction(None, now);
+    }
+}
+
+#[derive(Default)]
+struct LoopState {
+    connected_order: Vec<GamepadId>,
+    pads: HashMap<GamepadId, PerGamepadState>,
+    last_primary_info: Option<ActiveGamepadInfo>,
     last_count: Option<usize>,
+    last_keys: Option<Vec<String>>,
     live: ControllerLiveState,
     was_tester_active: bool,
+}
+
+impl LoopState {
+    fn reset_all_inputs(&mut self, now: Instant) {
+        for pad in self.pads.values_mut() {
+            pad.reset_inputs(now);
+        }
+        self.live = ControllerLiveState::default();
+    }
+
+    fn source_for(&self, id: GamepadId) -> Option<GamepadInputSource> {
+        let pad = self.pads.get(&id)?;
+        let is_primary = self.connected_order.first() == Some(&id);
+        Some(GamepadInputSource {
+            info: pad.info.clone(),
+            is_primary,
+        })
+    }
+
+    fn min_repeat_wait(&self, now: Instant) -> Option<Duration> {
+        self.pads
+            .values()
+            .filter_map(|p| p.repeater.time_until_next_repeat(now))
+            .min()
+    }
 }
 
 fn init_gilrs_and_sync(
@@ -119,7 +191,10 @@ fn init_gilrs_and_sync(
     tx: &mpsc::Sender<GamepadEvent>,
     egui_ctx: &egui::Context,
 ) -> Option<Gilrs> {
-    let gilrs = match Gilrs::new() {
+    let gilrs = match GilrsBuilder::new()
+        .add_mappings(EXTRA_LINUX_MAPPINGS)
+        .build()
+    {
         Ok(instance) => instance,
         Err(err) => {
             tracing::warn!("Gamepad subsystem unavailable: {err}");
@@ -127,18 +202,15 @@ fn init_gilrs_and_sync(
         }
     };
 
-    for (_, gp) in gilrs.gamepads().filter(|(_, gp)| gp.is_connected()) {
+    state.connected_order.clear();
+    state.pads.clear();
+
+    for (id, gp) in gilrs.gamepads().filter(|(_, gp)| gp.is_connected()) {
         log_gamepad_connected(gp);
+        ensure_pad_registered(&gilrs, id, state);
     }
 
-    sync_connected_count(&gilrs, state, tx, egui_ctx);
-
-    state.active_id = None;
-    let first_id = gilrs
-        .gamepads()
-        .find(|(_, gp)| gp.is_connected())
-        .map(|(id, _)| id);
-    update_active_gamepad(&gilrs, first_id, state, tx, egui_ctx);
+    sync_connected_state(&gilrs, state, tx, egui_ctx);
 
     Some(gilrs)
 }
@@ -150,18 +222,7 @@ fn run_gamepad_loop(
     suspension: &StreamSuspension,
     tester_active: &AtomicBool,
 ) {
-    let mut state = LoopState {
-        stick: StickState::default(),
-        triggers: TriggerDebounce::default(),
-        repeater: DirectionalRepeater::default(),
-        dpad_dir: None,
-        right_stick_scroll: 0.0,
-        active_id: None,
-        last_info: None,
-        last_count: None,
-        live: ControllerLiveState::default(),
-        was_tester_active: false,
-    };
+    let mut state = LoopState::default();
 
     let mut gilrs = init_gilrs_and_sync(&mut state, tx, egui_ctx);
     if gilrs.is_none() {
@@ -173,13 +234,15 @@ fn run_gamepad_loop(
             // Drop Gilrs completely so all `/dev/input/event*` fds are closed and zero evdev
             // traffic or force-feedback contention occurs while streaming.
             drop(gilrs.take());
-            state.dpad_dir = None;
-            state.right_stick_scroll = 0.0;
-            state.stick = StickState::default();
-            state.triggers.reset();
-            state.live = ControllerLiveState::default();
-            let _ = state.repeater.set_direction(None, Instant::now());
-            send_event(tx, egui_ctx, GamepadEvent::RightStickScroll(0.0));
+            state.reset_all_inputs(Instant::now());
+            send_event(
+                tx,
+                egui_ctx,
+                GamepadEvent::RightStickScroll {
+                    value: 0.0,
+                    source: None,
+                },
+            );
 
             suspension.wait_while_active_sync(shutdown);
             if shutdown.load(Ordering::Acquire) {
@@ -195,13 +258,15 @@ fn run_gamepad_loop(
         let in_tester = tester_active.load(Ordering::Acquire);
         if in_tester != state.was_tester_active {
             state.was_tester_active = in_tester;
-            state.dpad_dir = None;
-            state.right_stick_scroll = 0.0;
-            state.stick = StickState::default();
-            state.triggers.reset();
-            state.live = ControllerLiveState::default();
-            let _ = state.repeater.set_direction(None, Instant::now());
-            send_event(tx, egui_ctx, GamepadEvent::RightStickScroll(0.0));
+            state.reset_all_inputs(Instant::now());
+            send_event(
+                tx,
+                egui_ctx,
+                GamepadEvent::RightStickScroll {
+                    value: 0.0,
+                    source: None,
+                },
+            );
             if in_tester {
                 send_event(tx, egui_ctx, GamepadEvent::LiveState(state.live));
             }
@@ -216,8 +281,7 @@ fn run_gamepad_loop(
             MIN_REPEAT_POLL_TIMEOUT
         } else {
             state
-                .repeater
-                .time_until_next_repeat(now)
+                .min_repeat_wait(now)
                 .map_or(IDLE_POLL_TIMEOUT, |remaining| {
                     remaining.clamp(MIN_REPEAT_POLL_TIMEOUT, IDLE_POLL_TIMEOUT)
                 })
@@ -237,13 +301,23 @@ fn run_gamepad_loop(
         }
 
         // Reconcile connected gamepad count after polling so late Bluetooth hotplugs update PAD: N immediately.
-        sync_connected_count(active_gilrs, &mut state, tx, egui_ctx);
+        sync_connected_state(active_gilrs, &mut state, tx, egui_ctx);
 
-        if !suspension.is_active()
-            && !in_tester
-            && let Some(action) = state.repeater.poll_repeat(Instant::now())
-        {
-            send_event(tx, egui_ctx, GamepadEvent::Action(action));
+        if !suspension.is_active() && !in_tester {
+            let poll_now = Instant::now();
+            let order_snapshot = state.connected_order.clone();
+            for id in order_snapshot {
+                let is_primary = state.connected_order.first() == Some(&id);
+                if let Some(pad) = state.pads.get_mut(&id)
+                    && let Some(action) = pad.repeater.poll_repeat(poll_now)
+                {
+                    let source = GamepadInputSource {
+                        info: pad.info.clone(),
+                        is_primary,
+                    };
+                    send_event(tx, egui_ctx, GamepadEvent::Action { action, source });
+                }
+            }
         }
     }
 }
@@ -261,8 +335,8 @@ fn handle_gilrs_event(
     match event.event {
         EventType::Connected => {
             log_gamepad_connected(gilrs.gamepad(event.id));
-            sync_connected_count(gilrs, state, tx, egui_ctx);
-            update_active_gamepad(gilrs, Some(event.id), state, tx, egui_ctx);
+            ensure_pad_registered(gilrs, event.id, state);
+            sync_connected_state(gilrs, state, tx, egui_ctx);
         }
         EventType::Disconnected => {
             let gp = gilrs.gamepad(event.id);
@@ -272,51 +346,71 @@ fn handle_gilrs_event(
                 pid = ?gp.product_id().map(|p| format!("0x{p:04x}")),
                 "Gamepad disconnected"
             );
-            sync_connected_count(gilrs, state, tx, egui_ctx);
-            if state.active_id == Some(event.id) {
-                let fallback = gilrs
-                    .gamepads()
-                    .find(|(_, gp)| gp.is_connected())
-                    .map(|(id, _)| id);
-                update_active_gamepad(gilrs, fallback, state, tx, egui_ctx);
-            }
+            state.connected_order.retain(|&id| id != event.id);
+            state.pads.remove(&event.id);
+            sync_connected_state(gilrs, state, tx, egui_ctx);
             if in_tester {
                 state.live = ControllerLiveState::default();
                 send_event(tx, egui_ctx, GamepadEvent::LiveState(state.live));
             }
         }
-        EventType::ButtonPressed(button, code) => {
-            sync_connected_count(gilrs, state, tx, egui_ctx);
-            update_active_gamepad(gilrs, Some(event.id), state, tx, egui_ctx);
+        EventType::ButtonPressed(raw_button, code) => {
+            ensure_pad_registered(gilrs, event.id, state);
+            sync_connected_state(gilrs, state, tx, egui_ctx);
+
+            let button = resolve_button(raw_button, code);
             if in_tester {
                 apply_tester_button(&mut state.live, button, true);
                 send_event(tx, egui_ctx, GamepadEvent::LiveState(state.live));
                 return;
             }
+            let Some(source) = state.source_for(event.id) else {
+                return;
+            };
             if matches!(button, Button::LeftTrigger2 | Button::RightTrigger2) {
                 let is_right = button == Button::RightTrigger2;
                 let value = gilrs
                     .gamepad(event.id)
                     .button_data(button)
                     .map_or(1.0, gilrs::ev::state::ButtonData::value);
-                if let Some(ctrl_btn) = state.triggers.update_analog(is_right, value) {
-                    send_event(tx, egui_ctx, GamepadEvent::ButtonPressed(ctrl_btn));
+                if let Some(pad) = state.pads.get_mut(&event.id)
+                    && let Some(ctrl_btn) = pad.triggers.update_analog(is_right, value)
+                {
+                    send_event(
+                        tx,
+                        egui_ctx,
+                        GamepadEvent::ButtonPressed {
+                            button: ctrl_btn,
+                            source,
+                        },
+                    );
                 }
             } else if let Some(dir) = dpad_button_to_direction(button) {
-                state.dpad_dir = Some(dir);
-                if let Some(action) = state.repeater.set_direction(Some(dir), now) {
-                    send_event(tx, egui_ctx, GamepadEvent::Action(action));
+                if let Some(pad) = state.pads.get_mut(&event.id) {
+                    pad.dpad_dir = Some(dir);
+                    if let Some(action) = pad.repeater.set_direction(Some(dir), now) {
+                        send_event(tx, egui_ctx, GamepadEvent::Action { action, source });
+                    }
                 }
             } else if let Some(ctrl_btn) = ControllerButton::from_gilrs(button) {
-                send_event(tx, egui_ctx, GamepadEvent::ButtonPressed(ctrl_btn));
-            } else if is_trackpad_click_button(gilrs.gamepad(event.id), button, code) {
-                send_event(tx, egui_ctx, GamepadEvent::TrackpadClick);
+                send_event(
+                    tx,
+                    egui_ctx,
+                    GamepadEvent::ButtonPressed {
+                        button: ctrl_btn,
+                        source,
+                    },
+                );
+            } else if is_trackpad_click_button(gilrs.gamepad(event.id), raw_button, code) {
+                send_event(tx, egui_ctx, GamepadEvent::TrackpadClick { source });
             }
         }
-        EventType::ButtonReleased(button, _) => {
+        EventType::ButtonReleased(raw_button, code) => {
+            let button = resolve_button(raw_button, code);
             handle_button_released(event.id, button, gilrs, state, in_tester, now, tx, egui_ctx);
         }
-        EventType::ButtonChanged(button, value, _) => {
+        EventType::ButtonChanged(raw_button, value, code) => {
+            let button = resolve_button(raw_button, code);
             handle_button_changed(
                 event.id, button, value, gilrs, state, in_tester, tx, egui_ctx,
             );
@@ -349,31 +443,47 @@ fn handle_button_released(
         send_event(tx, egui_ctx, GamepadEvent::LiveState(state.live));
         return;
     }
+    let Some(source) = state.source_for(gamepad_id) else {
+        return;
+    };
     if matches!(button, Button::LeftTrigger2 | Button::RightTrigger2) {
         let is_right = button == Button::RightTrigger2;
         let analog_val = gilrs
             .gamepad(gamepad_id)
             .button_data(button)
             .map_or(0.0, gilrs::ev::state::ButtonData::value);
-        if analog_val <= crate::input::TRIGGER_RELEASE_THRESHOLD {
-            let _ = state.triggers.update_digital(is_right, false);
+        if analog_val <= crate::input::TRIGGER_RELEASE_THRESHOLD
+            && let Some(pad) = state.pads.get_mut(&gamepad_id)
+        {
+            let _ = pad.triggers.update_digital(is_right, false);
         }
         send_event(
             tx,
             egui_ctx,
-            GamepadEvent::ButtonReleased(if is_right {
-                ControllerButton::RightTrigger
-            } else {
-                ControllerButton::LeftTrigger
-            }),
+            GamepadEvent::ButtonReleased {
+                button: if is_right {
+                    ControllerButton::RightTrigger
+                } else {
+                    ControllerButton::LeftTrigger
+                },
+                source,
+            },
         );
     } else if let Some(dir) = dpad_button_to_direction(button)
-        && state.dpad_dir == Some(dir)
+        && let Some(pad) = state.pads.get_mut(&gamepad_id)
+        && pad.dpad_dir == Some(dir)
     {
-        state.dpad_dir = None;
-        let _ = state.repeater.set_direction(None, now);
+        pad.dpad_dir = None;
+        let _ = pad.repeater.set_direction(None, now);
     } else if let Some(ctrl_btn) = ControllerButton::from_gilrs(button) {
-        send_event(tx, egui_ctx, GamepadEvent::ButtonReleased(ctrl_btn));
+        send_event(
+            tx,
+            egui_ctx,
+            GamepadEvent::ButtonReleased {
+                button: ctrl_btn,
+                source,
+            },
+        );
     }
 }
 
@@ -410,11 +520,23 @@ fn handle_button_changed(
             _ => {}
         }
     } else if matches!(button, Button::LeftTrigger2 | Button::RightTrigger2) {
+        ensure_pad_registered(gilrs, gamepad_id, state);
+        sync_connected_state(gilrs, state, tx, egui_ctx);
         let is_right = button == Button::RightTrigger2;
-        if let Some(ctrl_btn) = state.triggers.update_analog(is_right, value) {
-            sync_connected_count(gilrs, state, tx, egui_ctx);
-            update_active_gamepad(gilrs, Some(gamepad_id), state, tx, egui_ctx);
-            send_event(tx, egui_ctx, GamepadEvent::ButtonPressed(ctrl_btn));
+        let Some(source) = state.source_for(gamepad_id) else {
+            return;
+        };
+        if let Some(pad) = state.pads.get_mut(&gamepad_id)
+            && let Some(ctrl_btn) = pad.triggers.update_analog(is_right, value)
+        {
+            send_event(
+                tx,
+                egui_ctx,
+                GamepadEvent::ButtonPressed {
+                    button: ctrl_btn,
+                    source,
+                },
+            );
         }
     }
 }
@@ -435,8 +557,8 @@ fn handle_axis_event(
     egui_ctx: &egui::Context,
 ) {
     if value.abs() > 0.25 {
-        sync_connected_count(gilrs, state, tx, egui_ctx);
-        update_active_gamepad(gilrs, Some(gamepad_id), state, tx, egui_ctx);
+        ensure_pad_registered(gilrs, gamepad_id, state);
+        sync_connected_state(gilrs, state, tx, egui_ctx);
     }
     if in_tester {
         if apply_tester_axis(&mut state.live, axis, value) {
@@ -444,21 +566,42 @@ fn handle_axis_event(
         }
         return;
     }
+    let Some(source) = state.source_for(gamepad_id) else {
+        return;
+    };
+    let Some(pad) = state.pads.get_mut(&gamepad_id) else {
+        return;
+    };
+
     match axis {
+        Axis::DPadX | Axis::DPadY => {
+            if axis == Axis::DPadX {
+                pad.dpad_axis_x = value;
+            } else {
+                pad.dpad_axis_y = value;
+            }
+            let dir = dpad_axes_to_direction(pad.dpad_axis_x, pad.dpad_axis_y);
+            if pad.dpad_dir != dir {
+                pad.dpad_dir = dir;
+                if let Some(action) = pad.repeater.set_direction(dir, now) {
+                    send_event(tx, egui_ctx, GamepadEvent::Action { action, source });
+                }
+            }
+        }
         Axis::LeftStickX => {
-            let dir = state.stick.set_x(value);
-            if state.dpad_dir.is_none()
-                && let Some(action) = state.repeater.set_direction(dir, now)
+            let dir = pad.stick.set_x(value);
+            if pad.dpad_dir.is_none()
+                && let Some(action) = pad.repeater.set_direction(dir, now)
             {
-                send_event(tx, egui_ctx, GamepadEvent::Action(action));
+                send_event(tx, egui_ctx, GamepadEvent::Action { action, source });
             }
         }
         Axis::LeftStickY => {
-            let dir = state.stick.set_y(value);
-            if state.dpad_dir.is_none()
-                && let Some(action) = state.repeater.set_direction(dir, now)
+            let dir = pad.stick.set_y(value);
+            if pad.dpad_dir.is_none()
+                && let Some(action) = pad.repeater.set_direction(dir, now)
             {
-                send_event(tx, egui_ctx, GamepadEvent::Action(action));
+                send_event(tx, egui_ctx, GamepadEvent::Action { action, source });
             }
         }
         Axis::RightStickY => {
@@ -468,17 +611,31 @@ fn handle_axis_event(
             } else {
                 0.0
             };
-            if (effective - state.right_stick_scroll).abs() > 0.02
-                || (effective == 0.0 && state.right_stick_scroll != 0.0)
+            if (effective - pad.right_stick_scroll).abs() > 0.02
+                || (effective == 0.0 && pad.right_stick_scroll != 0.0)
             {
-                state.right_stick_scroll = effective;
-                send_event(tx, egui_ctx, GamepadEvent::RightStickScroll(effective));
+                pad.right_stick_scroll = effective;
+                send_event(
+                    tx,
+                    egui_ctx,
+                    GamepadEvent::RightStickScroll {
+                        value: effective,
+                        source: Some(source),
+                    },
+                );
             }
         }
         Axis::LeftZ | Axis::RightZ => {
             let norm = f32::midpoint(value.clamp(-1.0, 1.0), 1.0);
-            if let Some(ctrl_btn) = state.triggers.update_analog(axis == Axis::RightZ, norm) {
-                send_event(tx, egui_ctx, GamepadEvent::ButtonPressed(ctrl_btn));
+            if let Some(ctrl_btn) = pad.triggers.update_analog(axis == Axis::RightZ, norm) {
+                send_event(
+                    tx,
+                    egui_ctx,
+                    GamepadEvent::ButtonPressed {
+                        button: ctrl_btn,
+                        source,
+                    },
+                );
             }
         }
         _ => {}
@@ -517,6 +674,16 @@ fn apply_tester_axis(live: &mut ControllerLiveState, axis: Axis, value: f32) -> 
             live.right_stick.1 = clamped;
             true
         }
+        Axis::DPadX => {
+            live.set_dpad(Direction::Left, clamped < -0.5);
+            live.set_dpad(Direction::Right, clamped > 0.5);
+            true
+        }
+        Axis::DPadY => {
+            live.set_dpad(Direction::Up, clamped > 0.5);
+            live.set_dpad(Direction::Down, clamped < -0.5);
+            true
+        }
         Axis::LeftZ => {
             let norm = f32::midpoint(clamped, 1.0).clamp(0.0, 1.0);
             live.left_trigger = norm;
@@ -529,7 +696,7 @@ fn apply_tester_axis(live: &mut ControllerLiveState, axis: Axis, value: f32) -> 
             live.set_button(ControllerButton::RightTrigger, norm > 0.15);
             true
         }
-        _ => false,
+        Axis::Unknown => false,
     }
 }
 
@@ -551,78 +718,160 @@ fn log_gamepad_connected(gp: gilrs::Gamepad<'_>) {
     );
 }
 
-fn sync_connected_count(
+fn ensure_pad_registered(gilrs: &Gilrs, id: GamepadId, state: &mut LoopState) {
+    if state.pads.contains_key(&id) {
+        if !state.connected_order.contains(&id) {
+            state.connected_order.push(id);
+        }
+        return;
+    }
+
+    let gp = gilrs.gamepad(id);
+    if !gp.is_connected() {
+        return;
+    }
+    let name = gp.name().to_owned();
+    let os_name = gp.os_name();
+    let vendor_id = gp.vendor_id();
+    let product_id = gp.product_id();
+    let detected_type = detect_controller_type(vendor_id, &name, os_name);
+    let model = detect_controller_model(vendor_id, product_id, &name, os_name);
+    let same_device_ordinal = gilrs
+        .gamepads()
+        .filter(|(other_id, other)| {
+            other.is_connected()
+                && usize::from(*other_id) < usize::from(id)
+                && other.vendor_id() == vendor_id
+                && other.product_id() == product_id
+                && other.os_name() == os_name
+        })
+        .count();
+    let profile_key = crate::system::controller_hw::resolve_linux_input_profile_key(
+        vendor_id,
+        product_id,
+        os_name,
+        same_device_ordinal,
+    );
+    let info = ActiveGamepadInfo {
+        name,
+        detected_type,
+        model,
+        vendor_id,
+        product_id,
+        profile_key,
+    };
+    state.connected_order.push(id);
+    state.pads.insert(id, PerGamepadState::new(info));
+}
+
+fn sync_connected_state(
     gilrs: &Gilrs,
     state: &mut LoopState,
     tx: &mpsc::Sender<GamepadEvent>,
     egui_ctx: &egui::Context,
 ) {
-    let count = connected_gamepad_count(gilrs);
+    let connected_ids: Vec<GamepadId> = gilrs
+        .gamepads()
+        .filter(|(_, gp)| gp.is_connected())
+        .map(|(id, _)| id)
+        .collect();
+
+    state
+        .connected_order
+        .retain(|id| connected_ids.contains(id));
+    state.pads.retain(|id, _| connected_ids.contains(id));
+    for id in connected_ids {
+        ensure_pad_registered(gilrs, id, state);
+    }
+
+    let count = state.connected_order.len();
     if state.last_count != Some(count) {
         state.last_count = Some(count);
         send_event(tx, egui_ctx, GamepadEvent::ConnectedCount(count));
     }
-}
 
-fn update_active_gamepad(
-    gilrs: &Gilrs,
-    candidate_id: Option<GamepadId>,
-    state: &mut LoopState,
-    tx: &mpsc::Sender<GamepadEvent>,
-    egui_ctx: &egui::Context,
-) {
-    if state.active_id == candidate_id && candidate_id.is_some() {
-        return;
+    let mut keys: Vec<String> = state
+        .connected_order
+        .iter()
+        .filter_map(|id| state.pads.get(id)?.info.profile_key.clone())
+        .map(|k| k.trim().to_ascii_uppercase())
+        .collect();
+    keys.sort();
+    keys.dedup();
+    if state.last_keys.as_ref() != Some(&keys) {
+        state.last_keys = Some(keys.clone());
+        send_event(tx, egui_ctx, GamepadEvent::ConnectedKeys(keys));
     }
 
-    state.active_id = candidate_id;
-    let info = candidate_id.map(|id| {
-        let gp = gilrs.gamepad(id);
-        let name = gp.name().to_owned();
-        let os_name = gp.os_name();
-        let vendor_id = gp.vendor_id();
-        let product_id = gp.product_id();
-        let detected_type = detect_controller_type(vendor_id, &name, os_name);
-        let model = detect_controller_model(vendor_id, product_id, &name, os_name);
-        let same_device_ordinal = gilrs
-            .gamepads()
-            .filter(|(other_id, other)| {
-                other.is_connected()
-                    && usize::from(*other_id) < usize::from(id)
-                    && other.vendor_id() == vendor_id
-                    && other.product_id() == product_id
-                    && other.os_name() == os_name
-            })
-            .count();
-        let profile_key = crate::system::controller_hw::resolve_linux_input_profile_key(
-            vendor_id,
-            product_id,
-            os_name,
-            same_device_ordinal,
-        );
-        ActiveGamepadInfo {
-            name,
-            detected_type,
-            model,
-            vendor_id,
-            product_id,
-            profile_key,
-        }
-    });
-
-    if info != state.last_info {
-        state.last_info.clone_from(&info);
-        send_event(tx, egui_ctx, GamepadEvent::ActiveController(info));
+    let primary_info = state
+        .connected_order
+        .first()
+        .and_then(|id| state.pads.get(id))
+        .map(|p| p.info.clone());
+    if primary_info != state.last_primary_info {
+        state.last_primary_info.clone_from(&primary_info);
+        send_event(tx, egui_ctx, GamepadEvent::ActiveController(primary_info));
     }
-}
-
-fn connected_gamepad_count(gilrs: &Gilrs) -> usize {
-    gilrs.gamepads().filter(|(_, gp)| gp.is_connected()).count()
 }
 
 fn send_event(tx: &mpsc::Sender<GamepadEvent>, egui_ctx: &egui::Context, event: GamepadEvent) {
     if tx.send(event).is_ok() {
         egui_ctx.request_repaint();
+    }
+}
+
+/// Resolves a `gilrs::Button`, falling back to standard Linux `EV_KEY` gamepad codes when
+/// `gilrs` reports `Button::Unknown` (for example on unmapped `DualShock` 4 firmware revisions).
+fn resolve_button(button: Button, code: gilrs::ev::Code) -> Button {
+    if button != Button::Unknown {
+        return button;
+    }
+    fallback_evdev_button(code.into_u32()).unwrap_or(Button::Unknown)
+}
+
+/// Maps standard Linux `EV_KEY` gamepad button codes (`0x130..=0x13e`, `0x220..=0x223`) to
+/// `gilrs::Button` when SDL mapping lookup fails.
+#[must_use]
+pub const fn fallback_evdev_button(raw_code: u32) -> Option<Button> {
+    const EV_KEY: u32 = 0x01;
+    let ev_type = raw_code >> 16;
+    if ev_type != 0 && ev_type != EV_KEY {
+        return None;
+    }
+    match raw_code & 0xFFFF {
+        0x130 => Some(Button::South),
+        0x131 => Some(Button::East),
+        0x133 => Some(Button::North),
+        0x134 => Some(Button::West),
+        0x136 => Some(Button::LeftTrigger),
+        0x137 => Some(Button::RightTrigger),
+        0x138 => Some(Button::LeftTrigger2),
+        0x139 => Some(Button::RightTrigger2),
+        0x13a => Some(Button::Select),
+        0x13b => Some(Button::Start),
+        0x13c => Some(Button::Mode),
+        0x13d => Some(Button::LeftThumb),
+        0x13e => Some(Button::RightThumb),
+        0x220 => Some(Button::DPadUp),
+        0x221 => Some(Button::DPadDown),
+        0x222 => Some(Button::DPadLeft),
+        0x223 => Some(Button::DPadRight),
+        _ => None,
+    }
+}
+
+#[must_use]
+fn dpad_axes_to_direction(x: f32, y: f32) -> Option<Direction> {
+    if y > 0.5 {
+        Some(Direction::Up)
+    } else if y < -0.5 {
+        Some(Direction::Down)
+    } else if x < -0.5 {
+        Some(Direction::Left)
+    } else if x > 0.5 {
+        Some(Direction::Right)
+    } else {
+        None
     }
 }
 
@@ -649,4 +898,34 @@ fn is_trackpad_click_button(gp: gilrs::Gamepad<'_>, button: Button, code: gilrs:
             .to_ascii_lowercase()
             .contains("wireless controller");
     is_sony && button == Button::Unknown && (code.into_u32() & 0xFFFF) == LINUX_BTN_LEFT
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_evdev_button_maps_standard_linux_ds4_buttons_and_ignores_touchpad_click() {
+        assert_eq!(fallback_evdev_button(0x0001_0130), Some(Button::South));
+        assert_eq!(fallback_evdev_button(0x0001_0131), Some(Button::East));
+        assert_eq!(fallback_evdev_button(0x0001_0133), Some(Button::North));
+        assert_eq!(fallback_evdev_button(0x0001_0134), Some(Button::West));
+        assert_eq!(fallback_evdev_button(0x0001_013a), Some(Button::Select));
+        assert_eq!(fallback_evdev_button(0x0001_013b), Some(Button::Start));
+        assert_eq!(fallback_evdev_button(0x0001_0220), Some(Button::DPadUp));
+        assert_eq!(fallback_evdev_button(0x0001_0223), Some(Button::DPadRight));
+        // Touchpad click (`BTN_LEFT` = 0x110) must NOT map to a standard gamepad button.
+        assert_eq!(fallback_evdev_button(0x0001_0110), None);
+        // Non-EV_KEY events (e.g. EV_ABS = 0x03) are ignored.
+        assert_eq!(fallback_evdev_button(0x0003_0130), None);
+    }
+
+    #[test]
+    fn dpad_axes_to_direction_resolves_cardinal_hat_axes() {
+        assert_eq!(dpad_axes_to_direction(0.0, 1.0), Some(Direction::Up));
+        assert_eq!(dpad_axes_to_direction(0.0, -1.0), Some(Direction::Down));
+        assert_eq!(dpad_axes_to_direction(-1.0, 0.0), Some(Direction::Left));
+        assert_eq!(dpad_axes_to_direction(1.0, 0.0), Some(Direction::Right));
+        assert_eq!(dpad_axes_to_direction(0.0, 0.0), None);
+    }
 }

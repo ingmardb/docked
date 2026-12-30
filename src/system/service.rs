@@ -903,6 +903,7 @@ async fn run_controller_hw_poller(
 ) {
     let mut last_snapshot: Option<Vec<ControllerHwInfo>> = None;
     let mut last_applied_leds: HashMap<String, [u8; 3]> = HashMap::new();
+    let mut slot_tracker = controller_hw::PlayerSlotTracker::default();
     let mut last_gen = profile_gen.load(Ordering::Acquire);
     let mut reported_led_error = false;
 
@@ -923,19 +924,24 @@ async fn run_controller_hw_poller(
         let cfg_snapshot = controller_cfg
             .read()
             .map_or_else(|_| ControllerConfig::default(), |g| g.clone());
+        let mut tracker_snapshot = slot_tracker.clone();
 
-        let (ctrls, next_leds) = tokio::task::spawn_blocking(move || {
-            let ctrls = controller_hw::scan_system_controllers(&cfg_snapshot);
+        let (ctrls, next_leds, updated_tracker) = tokio::task::spawn_blocking(move || {
+            let ctrls = controller_hw::scan_system_controllers_with_slots(
+                &cfg_snapshot,
+                &mut tracker_snapshot,
+            );
             let mut leds = Vec::with_capacity(ctrls.len());
             for ctrl in &ctrls {
                 if let (Some(target), Some(rgb)) = (&ctrl.led_target, ctrl.current_color_rgb) {
                     leds.push((ctrl.id.clone(), target.clone(), rgb));
                 }
             }
-            (ctrls, leds)
+            (ctrls, leds, tracker_snapshot)
         })
         .await
-        .unwrap_or_default();
+        .unwrap_or_else(|_| (Vec::new(), Vec::new(), slot_tracker.clone()));
+        slot_tracker = updated_tracker;
 
         // Only write sysfs LEDs when a controller newly connects or its target color changes.
         let active_ids: std::collections::HashSet<&str> =

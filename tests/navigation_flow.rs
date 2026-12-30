@@ -1129,10 +1129,13 @@ fn controller_profiles_remember_name_and_color_by_mac_and_auto_color_multiple_pa
         "P1"
     );
 
-    // Reset profile (row 3: 0=Rename, 1=LightbarColor, 2=ButtonMappings, 3=ResetProfile) restores default name & auto player color.
-    state.handle_action(NavAction::Down);
-    state.handle_action(NavAction::Down);
-    state.handle_action(NavAction::Down);
+    // Reset profile (row 6: 0=Summary, 1=Rename, 2=LightbarColor, 3=ButtonMappings,
+    // 4=UiControl, 5=Disconnect, 6=ResetProfile) restores default name & auto player color.
+    state.handle_action(NavAction::Down); // 2=LightbarColor
+    state.handle_action(NavAction::Down); // 3=ButtonMappings
+    state.handle_action(NavAction::Down); // 4=UiControl
+    state.handle_action(NavAction::Down); // 5=Disconnect
+    state.handle_action(NavAction::Down); // 6=ResetProfile
     state.handle_action(NavAction::Confirm);
     assert!(
         state
@@ -2307,5 +2310,117 @@ fn display_mode_persists_on_selection_and_restores_once_on_startup() {
     assert!(
         cmds.iter()
             .any(|c| matches!(c, AppCommand::ApplyDisplayMode { .. }))
+    );
+}
+
+#[test]
+fn controller_detail_ui_control_permission_and_disconnect_work_cleanly() {
+    use docked::config::ControllerUiControlMode;
+    use docked::system::controller_hw::ControllerHwInfo;
+
+    let mut state = AppState::default();
+    state.status.connected_gamepads = 2;
+    state.update_connected_gamepad_keys(vec![
+        "AA:11:22:33:44:01".to_owned(),
+        "BB:11:22:33:44:02".to_owned(),
+    ]);
+    state.apply_system_event(SystemEvent::ControllersHwUpdated(vec![
+        ControllerHwInfo {
+            id: "AA:11:22:33:44:01".to_owned(),
+            mac: Some("AA:11:22:33:44:01".to_owned()),
+            name: "DualSense Wireless Controller".to_owned(),
+            battery_percent: Some(90),
+            charging: false,
+            player_slot: 0,
+            current_color_rgb: Some([0, 90, 255]),
+            supports_led: true,
+            led_target: None,
+        },
+        ControllerHwInfo {
+            id: "BB:11:22:33:44:02".to_owned(),
+            mac: Some("BB:11:22:33:44:02".to_owned()),
+            name: "DualShock 4 Wireless Controller".to_owned(),
+            battery_percent: Some(75),
+            charging: false,
+            player_slot: 1,
+            current_color_rgb: Some([255, 25, 25]),
+            supports_led: true,
+            led_target: None,
+        },
+    ]));
+
+    // By default: Player 1 can control UI, Player 2 cannot.
+    assert!(state.is_controller_permitted_for_ui(Some("AA:11:22:33:44:01"), true));
+    assert!(!state.is_controller_permitted_for_ui(Some("BB:11:22:33:44:02"), false));
+
+    // Open ControllerDetail for Player 2 (DualShock 4) at UiControl row (index 4).
+    state.open_settings_category(
+        SettingsCategory::ControllersAndBluetooth,
+        SettingsPane::Content { index: 4 },
+    );
+    state.settings_sub_page = SettingsSubPage::ControllerDetail;
+    state.controller_detail_id = Some("BB:11:22:33:44:02".to_owned());
+    let _ = state.drain_commands();
+
+    // Off -> For This Session: permitted in memory, NOT saved to config.toml!
+    state.handle_action(NavAction::Right);
+    assert_eq!(
+        state.controller_ui_control_mode("BB:11:22:33:44:02"),
+        ControllerUiControlMode::ForThisSession
+    );
+    assert!(state.is_controller_permitted_for_ui(Some("BB:11:22:33:44:02"), false));
+    assert!(
+        !state
+            .config
+            .controller
+            .ui_control_always("BB:11:22:33:44:02")
+    );
+    assert!(!state.drain_commands().contains(&AppCommand::SaveConfig));
+
+    // For This Session -> Always: persisted to config.toml!
+    state.handle_action(NavAction::Right);
+    assert_eq!(
+        state.controller_ui_control_mode("BB:11:22:33:44:02"),
+        ControllerUiControlMode::Always
+    );
+    assert!(
+        state
+            .config
+            .controller
+            .ui_control_always("BB:11:22:33:44:02")
+    );
+    assert!(state.drain_commands().contains(&AppCommand::SaveConfig));
+
+    // Back to For This Session, then disconnect -> DisconnectBluetooth emitted & session grant pruned!
+    state.handle_action(NavAction::Left);
+    assert_eq!(
+        state.controller_ui_control_mode("BB:11:22:33:44:02"),
+        ControllerUiControlMode::ForThisSession
+    );
+    let _ = state.drain_commands();
+
+    state.handle_action(NavAction::Down); // index 5 = Disconnect
+    state.handle_action(NavAction::Confirm);
+    assert_eq!(state.settings_sub_page, SettingsSubPage::None);
+    let cmds = state.drain_commands();
+    assert!(cmds.contains(&AppCommand::DisconnectBluetooth {
+        mac: "BB:11:22:33:44:02".to_owned(),
+    }));
+
+    state.update_connected_gamepad_keys(vec!["AA:11:22:33:44:01".to_owned()]);
+    state.apply_system_event(SystemEvent::ControllersHwUpdated(vec![ControllerHwInfo {
+        id: "AA:11:22:33:44:01".to_owned(),
+        mac: Some("AA:11:22:33:44:01".to_owned()),
+        name: "DualSense Wireless Controller".to_owned(),
+        battery_percent: Some(90),
+        charging: false,
+        player_slot: 0,
+        current_color_rgb: Some([0, 90, 255]),
+        supports_led: true,
+        led_target: None,
+    }]));
+    assert_eq!(
+        state.controller_ui_control_mode("BB:11:22:33:44:02"),
+        ControllerUiControlMode::Off
     );
 }

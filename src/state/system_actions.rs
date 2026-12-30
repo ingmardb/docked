@@ -401,6 +401,7 @@ impl AppState {
             }
             SystemEvent::ControllersHwUpdated(ctrls) => {
                 self.system_ui.controllers_hw = ctrls;
+                self.prune_session_ui_control_ids();
                 self.clamp_settings_and_addons_focus();
             }
             SystemEvent::ControllerLedError(msg) => {
@@ -620,7 +621,10 @@ impl AppState {
             .is_some_and(|m| m.progress.is_some())
     }
 
-    /// Returns whether the user is currently viewing `Settings -> Controllers & Bluetooth`.
+    /// Returns whether the user is actively managing or scanning Bluetooth devices inside
+    /// `Settings -> Controllers & Bluetooth` (so background discovery pauses only while the
+    /// manual device drawer or manual scan is open, never blocking auto-search when disconnecting
+    /// the last controller from Controller Detail).
     #[must_use]
     pub fn is_bluetooth_manual_ui_active(&self) -> bool {
         matches!(
@@ -629,7 +633,7 @@ impl AppState {
                 category: SettingsCategory::ControllersAndBluetooth,
                 ..
             }
-        )
+        ) && (self.system_ui.bluetooth_scanning || self.system_ui.bluetooth_devices_expanded)
     }
 
     /// Builds the ordered focusable rows for [`SettingsCategory::Streaming`].
@@ -1224,8 +1228,10 @@ impl AppState {
         forward: bool,
     ) -> bool {
         if self.settings_sub_page == SettingsSubPage::ControllerDetail {
-            if ControllerDetailItem::from_index(index) == Some(ControllerDetailItem::LightbarColor)
-            {
+            if matches!(
+                ControllerDetailItem::from_index(index),
+                Some(ControllerDetailItem::LightbarColor | ControllerDetailItem::UiControl)
+            ) {
                 self.activate_controller_detail_item(index, forward);
                 return true;
             }
@@ -1715,7 +1721,53 @@ impl AppState {
                     pane: SettingsPane::Content { index: 0 },
                 };
             }
+            ControllerDetailItem::UiControl => {
+                let current = self.controller_ui_control_mode(&mac_key);
+                let next = if forward {
+                    current.next()
+                } else {
+                    current.prev()
+                };
+                self.set_controller_ui_control_mode(&mac_key, next);
+                self.status_banner = Some(format!("Interface control: {}", next.label()));
+            }
+            ControllerDetailItem::Disconnect => {
+                let bt_mac = self
+                    .system_ui
+                    .controllers_hw
+                    .iter()
+                    .find(|c| {
+                        c.id.eq_ignore_ascii_case(&mac_key)
+                            || c.mac
+                                .as_deref()
+                                .is_some_and(|m| m.eq_ignore_ascii_case(&mac_key))
+                    })
+                    .and_then(|c| c.mac.clone())
+                    .or_else(|| crate::system::controller_hw::normalize_mac(&mac_key));
+                if let Some(mac) = bt_mac {
+                    let display = self.remap_profile_display_name(&mac_key);
+                    self.status_banner = Some(format!("Disconnecting {display}..."));
+                    self.settings_sub_page = SettingsSubPage::None;
+                    self.controller_detail_id = None;
+                    self.focus = FocusRegion::Settings {
+                        category: SettingsCategory::ControllersAndBluetooth,
+                        pane: SettingsPane::Content { index: 0 },
+                    };
+                    self.clamp_settings_and_addons_focus();
+                    self.pending_commands
+                        .push(AppCommand::DisconnectBluetooth { mac });
+                    self.pending_commands
+                        .push(AppCommand::UpdateBluetoothContext);
+                } else {
+                    self.status_banner = Some(
+                        "USB controllers cannot be disconnected wirelessly — unplug to disconnect"
+                            .to_owned(),
+                    );
+                }
+            }
             ControllerDetailItem::ResetProfile => {
+                self.session_ui_control_ids
+                    .remove(&mac_key.trim().to_ascii_uppercase());
                 self.config.controller.reset_controller_profile(&mac_key);
                 self.status_banner =
                     Some("Reset controller name, lightbar color, and button mappings".to_owned());
@@ -2163,6 +2215,8 @@ impl AppState {
                 self.stop_bt_scan_if_active();
             }
             self.clamp_settings_and_addons_focus();
+            self.pending_commands
+                .push(AppCommand::UpdateBluetoothContext);
         } else if expanded && index == 2 {
             self.pending_confirm = None;
             if self.system_ui.bluetooth_scanning {

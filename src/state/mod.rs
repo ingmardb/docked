@@ -872,6 +872,11 @@ pub struct AppState {
     pub held_gamepad_buttons: u16,
     /// Active button-capture state when remapping an action in Settings -> Controller.
     pub remap_capture: Option<RemapCapture>,
+    /// Controllers temporarily allowed to navigate the Docked UI for the current session only
+    /// (normalized uppercase MAC/ID; never persisted to `config.toml`, cleared on disconnect).
+    pub session_ui_control_ids: HashSet<String>,
+    /// Normalized uppercase profile keys of all currently connected `gilrs` gamepads.
+    pub connected_gamepad_keys: HashSet<String>,
     /// Cached UI state for native Linux system settings sub-views.
     pub system_ui: SystemUiState,
     /// Cached resolved path of the Moonlight CLI executable (computed off the UI thread).
@@ -946,6 +951,8 @@ impl AppState {
             active_gamepad: None,
             held_gamepad_buttons: 0,
             remap_capture: None,
+            session_ui_control_ids: HashSet::new(),
+            connected_gamepad_keys: HashSet::new(),
             system_ui: SystemUiState::default(),
             resolved_moonlight_bin,
             demo_input_text: String::new(),
@@ -961,6 +968,145 @@ impl AppState {
     /// Drains all queued side-effect [`AppCommand`]s.
     pub fn drain_commands(&mut self) -> Vec<AppCommand> {
         std::mem::take(&mut self.pending_commands)
+    }
+
+    /// Returns the effective UI control permission mode (`Off`, `For This Session`, or `Always`)
+    /// for `profile_key`.
+    #[must_use]
+    pub fn controller_ui_control_mode(
+        &self,
+        profile_key: &str,
+    ) -> crate::config::ControllerUiControlMode {
+        let key = profile_key.trim().to_ascii_uppercase();
+        if self.config.controller.ui_control_always(&key) {
+            crate::config::ControllerUiControlMode::Always
+        } else if self.session_ui_control_ids.contains(&key) {
+            crate::config::ControllerUiControlMode::ForThisSession
+        } else {
+            crate::config::ControllerUiControlMode::Off
+        }
+    }
+
+    /// Sets the UI control permission mode for `profile_key`.
+    ///
+    /// - `Off`: removes temporary session permission and clears persistent `Always` flag.
+    /// - `ForThisSession`: grants temporary in-memory permission without writing it to disk
+    ///   (clears any prior `Always` flag).
+    /// - `Always`: saves persistent permission to `config.toml` by MAC/ID.
+    pub fn set_controller_ui_control_mode(
+        &mut self,
+        profile_key: &str,
+        mode: crate::config::ControllerUiControlMode,
+    ) {
+        let key = profile_key.trim().to_ascii_uppercase();
+        if key.is_empty() {
+            return;
+        }
+        let config_changed = match mode {
+            crate::config::ControllerUiControlMode::Off => {
+                self.session_ui_control_ids.remove(&key);
+                self.config.controller.set_ui_control_always(&key, false)
+            }
+            crate::config::ControllerUiControlMode::ForThisSession => {
+                self.session_ui_control_ids.insert(key.clone());
+                self.config.controller.set_ui_control_always(&key, false)
+            }
+            crate::config::ControllerUiControlMode::Always => {
+                self.session_ui_control_ids.remove(&key);
+                self.config.controller.set_ui_control_always(&key, true)
+            }
+        };
+        if config_changed {
+            self.pending_commands.push(AppCommand::SaveConfig);
+        }
+    }
+
+    /// Updates the set of connected `gilrs` gamepad profile keys and prunes expired temporary
+    /// `For This Session` permissions for any controller that disconnected.
+    pub fn update_connected_gamepad_keys(&mut self, keys: Vec<String>) {
+        self.connected_gamepad_keys = keys
+            .into_iter()
+            .map(|k| k.trim().to_ascii_uppercase())
+            .filter(|k| !k.is_empty())
+            .collect();
+        self.prune_session_ui_control_ids();
+    }
+
+    /// Drops any `For This Session` UI control grants belonging to controllers that are no longer
+    /// connected in either `gilrs` or sysfs hardware telemetry.
+    pub(super) fn prune_session_ui_control_ids(&mut self) {
+        if self.session_ui_control_ids.is_empty() {
+            return;
+        }
+        let hw = &self.system_ui.controllers_hw;
+        let gilrs_keys = &self.connected_gamepad_keys;
+        if hw.is_empty() && gilrs_keys.is_empty() {
+            if self.status.connected_gamepads == 0 {
+                self.session_ui_control_ids.clear();
+            }
+            return;
+        }
+        self.session_ui_control_ids.retain(|key| {
+            gilrs_keys.contains(key)
+                || hw.iter().any(|c| {
+                    c.id.eq_ignore_ascii_case(key)
+                        || c.mac
+                            .as_deref()
+                            .is_some_and(|m| m.eq_ignore_ascii_case(key))
+                })
+        });
+    }
+
+    /// Returns whether the controller identified by `(source_key, is_primary_gamepad)` is allowed
+    /// to navigate the Docked UI right now.
+    ///
+    /// Player 1 (lowest connected player slot), a sole connected controller, Controller Tester,
+    /// and button remap capture are always permitted so the user can never be locked out.
+    #[must_use]
+    pub fn is_controller_permitted_for_ui(
+        &self,
+        source_key: Option<&str>,
+        is_primary_gamepad: bool,
+    ) -> bool {
+        if self.controller_tester.is_some() || self.remap_capture.is_some() {
+            return true;
+        }
+        if self.status.connected_gamepads <= 1 {
+            return true;
+        }
+
+        if let Some(raw_key) = source_key {
+            let key = raw_key.trim();
+            if !key.is_empty() {
+                if let Some(min_slot) = self
+                    .system_ui
+                    .controllers_hw
+                    .iter()
+                    .map(|c| c.player_slot)
+                    .min()
+                    && let Some(hw) = self.system_ui.controllers_hw.iter().find(|c| {
+                        c.id.eq_ignore_ascii_case(key)
+                            || c.mac
+                                .as_deref()
+                                .is_some_and(|m| m.eq_ignore_ascii_case(key))
+                    })
+                {
+                    if hw.player_slot == min_slot {
+                        return true;
+                    }
+                    return self.controller_ui_control_mode(key)
+                        != crate::config::ControllerUiControlMode::Off;
+                }
+
+                if is_primary_gamepad {
+                    return true;
+                }
+                return self.controller_ui_control_mode(key)
+                    != crate::config::ControllerUiControlMode::Off;
+            }
+        }
+
+        is_primary_gamepad
     }
 
     /// Resolves the stable profile key (normalized MAC / ID) of the currently active connected

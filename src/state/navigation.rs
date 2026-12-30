@@ -406,17 +406,24 @@ pub enum ControllerDetailItem {
     LightbarColor,
     /// Open per-controller button mappings & hotkeys editor for this controller.
     ButtonMappings,
-    /// Reset custom name, lightbar color, and button mappings back to defaults.
+    /// Control whether this controller can navigate the Docked UI as Player 2+ (`Off` /
+    /// `For This Session` / `Always`).
+    UiControl,
+    /// Disconnect this Bluetooth controller immediately.
+    Disconnect,
+    /// Reset custom name, lightbar color, UI control permission, and button mappings back to defaults.
     ResetProfile,
 }
 
 impl ControllerDetailItem {
     /// Ordered list of all controller detail rows.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Summary,
         Self::Rename,
         Self::LightbarColor,
         Self::ButtonMappings,
+        Self::UiControl,
+        Self::Disconnect,
         Self::ResetProfile,
     ];
 
@@ -428,7 +435,9 @@ impl ControllerDetailItem {
             Self::Rename => 1,
             Self::LightbarColor => 2,
             Self::ButtonMappings => 3,
-            Self::ResetProfile => 4,
+            Self::UiControl => 4,
+            Self::Disconnect => 5,
+            Self::ResetProfile => 6,
         }
     }
 

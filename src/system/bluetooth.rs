@@ -218,6 +218,7 @@ struct BackoffState {
 pub struct BluetoothCoordinator {
     ctx: BluetoothContext,
     wake_window_expires_at: Option<Instant>,
+    pending_disconnect_wake: bool,
     periodic_phase: Option<PeriodicScanPhase>,
     session_ignored_macs: HashSet<String>,
     reconnect_backoff: HashMap<String, BackoffState>,
@@ -229,9 +230,17 @@ impl BluetoothCoordinator {
     /// Updates the coordinator's external gating context, immediately cancelling any active
     /// timed wake window or periodic duty cycle when gamepads connect, streaming starts,
     /// Bluetooth powers off, manual Bluetooth UI opens, or the mode changes.
+    ///
+    /// When the last connected controller disconnects (`connected_gamepads` transitions `> 0 -> 0`),
+    /// arms `pending_disconnect_wake` so [`Self::tick`] automatically opens a fresh discovery
+    /// window as soon as background hunting is eligible.
     pub fn update_context(&mut self, ctx: BluetoothContext) {
+        if self.ctx.connected_gamepads > 0 && ctx.connected_gamepads == 0 {
+            self.pending_disconnect_wake = true;
+        }
         if !ctx.adapter_powered || ctx.connected_gamepads > 0 {
             self.reconnect_backoff.clear();
+            self.pending_disconnect_wake = false;
         }
         let bg_allowed = ctx.adapter_powered
             && !ctx.stream_active
@@ -264,6 +273,7 @@ impl BluetoothCoordinator {
         {
             return false;
         }
+        self.pending_disconnect_wake = false;
         self.wake_window_expires_at = Some(now + DISPLAY_WAKE_PAIR_WINDOW);
         true
     }
@@ -276,11 +286,20 @@ impl BluetoothCoordinator {
             self.wake_window_expires_at = None;
         }
 
-        let periodic_eligible = self.ctx.adapter_powered
+        let bg_allowed = self.ctx.adapter_powered
             && !self.ctx.stream_active
             && !self.ctx.manual_ui_active
-            && self.ctx.connected_gamepads == 0
-            && self.ctx.auto_pair_mode == AutoPairDiscoveryMode::Periodic;
+            && self.ctx.connected_gamepads == 0;
+
+        if self.pending_disconnect_wake && bg_allowed {
+            self.pending_disconnect_wake = false;
+            if self.ctx.auto_pair_mode == AutoPairDiscoveryMode::OnDisplayWake {
+                self.wake_window_expires_at = Some(now + DISPLAY_WAKE_PAIR_WINDOW);
+            }
+        }
+
+        let periodic_eligible =
+            bg_allowed && self.ctx.auto_pair_mode == AutoPairDiscoveryMode::Periodic;
 
         if !periodic_eligible {
             self.periodic_phase = None;
@@ -1432,5 +1451,70 @@ Device 11:22:33:44:55:66
         assert_eq!(devices[1].name, "Xbox Wireless Controller");
         assert_eq!(devices[2].name, "AirPods Pro");
         assert_eq!(devices[3].name, "AA Random Beacon");
+    }
+
+    #[test]
+    fn last_controller_disconnect_automatically_starts_discovery_window() {
+        let mut coord = BluetoothCoordinator::default();
+        let t0 = Instant::now();
+
+        // Start with 1 controller connected in default OnDisplayWake mode -> Idle.
+        let mut ctx = BluetoothContext {
+            adapter_powered: true,
+            connected_gamepads: 1,
+            stream_active: false,
+            manual_ui_active: false,
+            manual_scan_requested: false,
+            auto_connect_enabled: true,
+            auto_pair_mode: AutoPairDiscoveryMode::OnDisplayWake,
+        };
+        coord.update_context(ctx);
+        coord.tick(t0);
+        assert_eq!(coord.mode_at(t0), BluetoothMode::Idle);
+
+        // Last controller disconnects (1 -> 0) -> automatically opens 3-min discovery window.
+        ctx.connected_gamepads = 0;
+        coord.update_context(ctx);
+        coord.tick(t0 + Duration::from_secs(1));
+        assert_eq!(
+            coord.mode_at(t0 + Duration::from_secs(1)),
+            BluetoothMode::BackgroundHunt {
+                auto_connect: true,
+                auto_pair_scanning: true,
+                periodic_paused: false,
+            }
+        );
+        assert!(
+            coord
+                .pairing_window_expires_at(t0 + Duration::from_secs(1))
+                .is_some()
+        );
+
+        // Connecting a new controller cancels discovery immediately; if it disconnects while
+        // manual Bluetooth UI is open, discovery automatically starts once manual UI closes.
+        ctx.connected_gamepads = 1;
+        ctx.manual_ui_active = true;
+        coord.update_context(ctx);
+        coord.tick(t0 + Duration::from_secs(10));
+
+        ctx.connected_gamepads = 0;
+        coord.update_context(ctx);
+        coord.tick(t0 + Duration::from_secs(11));
+        assert_eq!(
+            coord.mode_at(t0 + Duration::from_secs(11)),
+            BluetoothMode::ManualUi { scanning: false }
+        );
+
+        ctx.manual_ui_active = false;
+        coord.update_context(ctx);
+        coord.tick(t0 + Duration::from_secs(12));
+        assert_eq!(
+            coord.mode_at(t0 + Duration::from_secs(12)),
+            BluetoothMode::BackgroundHunt {
+                auto_connect: true,
+                auto_pair_scanning: true,
+                periodic_paused: false,
+            }
+        );
     }
 }

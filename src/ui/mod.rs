@@ -782,7 +782,14 @@ impl eframe::App for LauncherApp {
         }
         for event in self.gamepad.drain_events() {
             match event {
-                GamepadEvent::Action(action) => {
+                GamepadEvent::Action { action, source } => {
+                    if !self.state.is_controller_permitted_for_ui(
+                        source.info.profile_key.as_deref(),
+                        source.is_primary,
+                    ) {
+                        continue;
+                    }
+                    self.state.active_gamepad = Some(source.info);
                     had_user_activity = true;
                     had_gamepad_input = true;
                     if action == NavAction::Confirm {
@@ -790,7 +797,14 @@ impl eframe::App for LauncherApp {
                     }
                     self.state.handle_action(action);
                 }
-                GamepadEvent::ButtonPressed(button) => {
+                GamepadEvent::ButtonPressed { button, source } => {
+                    if !self.state.is_controller_permitted_for_ui(
+                        source.info.profile_key.as_deref(),
+                        source.is_primary,
+                    ) {
+                        continue;
+                    }
+                    self.state.active_gamepad = Some(source.info);
                     had_user_activity = true;
                     had_gamepad_input = true;
                     if self
@@ -803,17 +817,39 @@ impl eframe::App for LauncherApp {
                     }
                     self.state.handle_controller_button(button);
                 }
-                GamepadEvent::ButtonReleased(button) => {
+                GamepadEvent::ButtonReleased { button, source } => {
+                    if !self.state.is_controller_permitted_for_ui(
+                        source.info.profile_key.as_deref(),
+                        source.is_primary,
+                    ) {
+                        continue;
+                    }
                     self.state.handle_controller_button_released(button);
                 }
-                GamepadEvent::RightStickScroll(val) => {
-                    self.right_stick_scroll_y = val;
-                    if val.abs() >= RIGHT_STICK_SCROLL_DEADZONE {
-                        had_user_activity = true;
-                        had_gamepad_input = true;
+                GamepadEvent::RightStickScroll { value, source } => {
+                    if let Some(src) = source {
+                        if !self.state.is_controller_permitted_for_ui(
+                            src.info.profile_key.as_deref(),
+                            src.is_primary,
+                        ) {
+                            continue;
+                        }
+                        if value.abs() >= RIGHT_STICK_SCROLL_DEADZONE {
+                            self.state.active_gamepad = Some(src.info);
+                            had_user_activity = true;
+                            had_gamepad_input = true;
+                        }
                     }
+                    self.right_stick_scroll_y = value;
                 }
-                GamepadEvent::TrackpadClick => {
+                GamepadEvent::TrackpadClick { source } => {
+                    if !self.state.is_controller_permitted_for_ui(
+                        source.info.profile_key.as_deref(),
+                        source.is_primary,
+                    ) {
+                        continue;
+                    }
+                    self.state.active_gamepad = Some(source.info);
                     had_user_activity = true;
                     if self.state.handle_trackpad_click() {
                         toggle_cursor_requested = true;
@@ -832,6 +868,7 @@ impl eframe::App for LauncherApp {
                     if count == 0 {
                         self.right_stick_scroll_y = 0.0;
                         self.state.held_gamepad_buttons = 0;
+                        self.state.session_ui_control_ids.clear();
                     } else {
                         self.state.system_ui.bluetooth_pairing_window_until = None;
                     }
@@ -839,8 +876,13 @@ impl eframe::App for LauncherApp {
                     self.sync_bt_context();
                     self.system.refresh_controller_hardware();
                 }
+                GamepadEvent::ConnectedKeys(keys) => {
+                    self.state.update_connected_gamepad_keys(keys);
+                }
                 GamepadEvent::ActiveController(info) => {
-                    self.state.active_gamepad = info;
+                    if info.is_none() || self.state.active_gamepad.is_none() {
+                        self.state.active_gamepad = info;
+                    }
                 }
             }
         }

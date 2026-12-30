@@ -1256,6 +1256,25 @@ pub(crate) fn show_controller_detail(
     } else {
         "Global Default"
     };
+    let ui_control_mode = state.controller_ui_control_mode(mac_key);
+    let min_hw_slot = state
+        .system_ui
+        .controllers_hw
+        .iter()
+        .map(|c| c.player_slot)
+        .min();
+    let is_primary_slot = hw.is_some_and(|c| min_hw_slot == Some(c.player_slot));
+    let ui_control_summary = if is_primary_slot {
+        format!(
+            "Primary (P{} • Saved: {})",
+            slot_idx + 1,
+            ui_control_mode.label()
+        )
+    } else {
+        ui_control_mode.label().to_owned()
+    };
+    let has_bt_mac = hw.and_then(|c| c.mac.as_deref()).is_some()
+        || crate::system::controller_hw::normalize_mac(mac_key).is_some();
 
     let mut clicked = None;
     for (idx, item) in ControllerDetailItem::ALL.iter().enumerate() {
@@ -1272,6 +1291,7 @@ pub(crate) fn show_controller_detail(
                     ("MAC / ID", mac_key),
                     ("Active Lightbar", color_label.as_str()),
                     ("Button Mappings", mappings_status),
+                    ("Interface Control", ui_control_summary.as_str()),
                 ],
             ),
             ControllerDetailItem::Rename => action_row(
@@ -1320,12 +1340,35 @@ pub(crate) fn show_controller_detail(
                     RowTone::Normal,
                 )
             }
+            ControllerDetailItem::UiControl => {
+                let sub = if is_primary_slot {
+                    "Player 1 always controls the UI • Setting applies when used as Player 2+"
+                } else {
+                    "Allow this controller to navigate Docked as Player 2+ (Off / Session / Always)"
+                };
+                stepper_row(
+                    ui,
+                    ctx,
+                    idx,
+                    "Interface Control",
+                    sub,
+                    ui_control_mode.label(),
+                )
+            }
+            ControllerDetailItem::Disconnect => {
+                let sub = if has_bt_mac {
+                    "Disconnect this Bluetooth controller immediately"
+                } else {
+                    "USB controller — unplug cable to disconnect"
+                };
+                action_row(ui, ctx, idx, "Disconnect Controller", sub, RowTone::Danger)
+            }
             ControllerDetailItem::ResetProfile => action_row(
                 ui,
                 ctx,
                 idx,
                 "Reset Name, Color & Mappings",
-                "Restore hardware name, automatic lightbar color, and Global Default mappings",
+                "Restore hardware name, automatic lightbar color, UI control, and Global Default mappings",
                 RowTone::Danger,
             ),
         };

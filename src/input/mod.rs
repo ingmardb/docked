@@ -654,24 +654,60 @@ impl<'a> ButtonGlyphs<'a> {
     }
 }
 
+/// Identifies the gamepad that generated a [`GamepadEvent`], used to enforce per-controller
+/// UI navigation permissions (`Off` / `For This Session` / `Always`) and dynamic button glyphs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GamepadInputSource {
+    /// Connected controller metadata (name, model, VID/PID, resolved profile key / MAC).
+    pub info: ActiveGamepadInfo,
+    /// `true` when this gamepad is the first-connected active `gilrs` gamepad.
+    pub is_primary: bool,
+}
+
 /// Events emitted from the background gamepad listener thread.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GamepadEvent {
     /// A translated directional navigation action.
-    Action(NavAction),
+    Action {
+        /// Navigation action.
+        action: NavAction,
+        /// Source controller that generated this action.
+        source: GamepadInputSource,
+    },
     /// A raw controller button press (mapped or captured by `AppState`).
-    ButtonPressed(ControllerButton),
+    ButtonPressed {
+        /// Pressed button.
+        button: ControllerButton,
+        /// Source controller that generated this press.
+        source: GamepadInputSource,
+    },
     /// A raw controller button release (used for multi-button combo modifiers).
-    ButtonReleased(ControllerButton),
+    ButtonReleased {
+        /// Released button.
+        button: ControllerButton,
+        /// Source controller that generated this release.
+        source: GamepadInputSource,
+    },
     /// Right analog stick vertical scroll deflection in `-1.0..=1.0` (`+1.0` = up, `0.0` = centered).
-    RightStickScroll(f32),
+    RightStickScroll {
+        /// Vertical scroll deflection.
+        value: f32,
+        /// Source controller (`None` when synthetically reset to `0.0` on suspend/disconnect).
+        source: Option<GamepadInputSource>,
+    },
     /// `DualSense` / `DualShock` touchpad click event received from the gamepad interface.
-    TrackpadClick,
+    TrackpadClick {
+        /// Source controller that clicked its touchpad.
+        source: GamepadInputSource,
+    },
     /// Live input state emitted while the interactive Controller Tester is open.
     LiveState(ControllerLiveState),
     /// Updated count of currently connected gamepads.
     ConnectedCount(usize),
-    /// Active gamepad metadata changed (connection, disconnect, or controller swap).
+    /// Normalized profile keys of all currently connected `gilrs` gamepads (used to prune
+    /// temporary `For This Session` UI control permissions upon disconnect).
+    ConnectedKeys(Vec<String>),
+    /// Primary/fallback active gamepad metadata changed (e.g. initial connect or disconnect).
     ActiveController(Option<ActiveGamepadInfo>),
 }
 
