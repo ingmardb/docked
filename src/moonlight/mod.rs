@@ -16,6 +16,7 @@ use crate::error::MoonlightError;
 
 pub mod conf;
 pub mod discovery;
+pub mod health;
 pub mod service;
 pub mod wol;
 
@@ -426,8 +427,11 @@ pub async fn quit_app(binary: &str, address: &str) -> Result<(), MoonlightError>
 /// `PlayStation` `hidraw` HIDAPI in `KeepDockedColor` mode to prevent kernel `hid-playstation`
 /// vs. SDL2 LED flickering and Bluetooth `SetControllerLED` frametime spikes).
 ///
-/// Stdout is discarded and stderr is capped to a small rolling tail buffer so multi-hour streams
-/// never accumulate unbounded log data in RAM.
+/// - When `capture_log_path` is `Some(path)` (Layer 2 telemetry analysis enabled): opens and
+///   truncates `path` once and redirects both stdout and stderr directly via OS file descriptors
+///   (`Stdio::from(file)`) so Docked executes zero pipe reads and zero wakeups while streaming.
+/// - When `capture_log_path` is `None` (Layer 2 telemetry disabled): leaves Moonlight's stdio
+///   handling untouched (`stdout(Stdio::null())`, bounded stderr tail) and skips all log files.
 ///
 /// # Errors
 ///
@@ -440,20 +444,49 @@ pub async fn stream_app(
     settings: &StreamSettings,
     display_mode: Option<(u32, u32, u32)>,
     lightbar_mode: ControllerLightbarMode,
+    capture_log_path: Option<&std::path::Path>,
 ) -> Result<(), MoonlightError> {
     let args = build_stream_args_with_display(address, app, settings, display_mode);
     let mut cmd = Command::new(binary);
-    cmd.args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    cmd.args(&args).stdin(Stdio::null()).kill_on_drop(true);
     for &(key, value) in lightbar_mode.moonlight_env_overrides() {
         cmd.env(key, value);
     }
+
+    // When Layer 2 log capture is enabled, attach stdout/stderr directly via OS file descriptors
+    // so zero async pipe readers or timers run during gameplay.
+    let mut fd_capture_path: Option<PathBuf> = None;
+    if let Some(log_path) = capture_log_path
+        && let Some((stdout_fd, stderr_fd)) = open_capture_log_fds(log_path)
+    {
+        cmd.stdout(Stdio::from(stdout_fd))
+            .stderr(Stdio::from(stderr_fd));
+        fd_capture_path = Some(log_path.to_path_buf());
+    } else {
+        cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+    }
+
     let mut child = cmd
         .spawn()
         .map_err(|err| map_spawn_error(binary, "moonlight stream", err))?;
+
+    if let Some(log_path) = fd_capture_path {
+        let status = child
+            .wait()
+            .await
+            .map_err(|err| map_spawn_error(binary, "moonlight stream", err))?;
+
+        if !status.success() {
+            let tail = read_file_tail_bytes(&log_path, MAX_CAPTURED_STDERR_BYTES);
+            let stderr = capture_error_output(&tail, &[]);
+            return Err(MoonlightError::CommandFailed {
+                command: format!("{binary} stream {address} {app}"),
+                code: status.code(),
+                stderr,
+            });
+        }
+        return Ok(());
+    }
 
     let stderr_pipe = child.stderr.take();
     let (status, stderr_tail) = tokio::join!(child.wait(), async move {
@@ -474,6 +507,41 @@ pub async fn stream_app(
     }
 
     Ok(())
+}
+
+fn open_capture_log_fds(path: &std::path::Path) -> Option<(std::fs::File, std::fs::File)> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let stdout_file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .inspect_err(|err| {
+            tracing::warn!(
+                "Could not open Moonlight telemetry log {}: {err}",
+                path.display()
+            );
+        })
+        .ok()?;
+    let stderr_file = stdout_file.try_clone().ok()?;
+    Some((stdout_file, stderr_file))
+}
+
+fn read_file_tail_bytes(path: &std::path::Path, max_bytes: usize) -> Vec<u8> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let len = file.metadata().map_or(0, |m| m.len());
+    let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if len > max_u64 {
+        let _ = file.seek(SeekFrom::Start(len - max_u64));
+    }
+    let mut buf = Vec::new();
+    let _ = file.read_to_end(&mut buf);
+    buf
 }
 
 async fn read_bounded_tail<R: AsyncRead + Unpin>(mut reader: R, max_bytes: usize) -> Vec<u8> {

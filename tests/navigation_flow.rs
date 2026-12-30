@@ -2837,3 +2837,127 @@ fn end_game_task_tile_appears_when_session_active_and_quits_via_confirmation() {
     assert_eq!(state.tiles.len(), 1);
     assert_eq!(state.tiles[0].status, TileStatus::Online);
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies Stream Health toggles, pre-launch warning modal, Match FPS & Launch, and post-stream alert end-to-end"
+)]
+fn stream_health_unified_settings_warning_modal_and_last_report_flow() {
+    use docked::config::{FrameRate, VideoCodec};
+    use docked::moonlight::health::{
+        MoonlightLogWarnings, MoonlightSessionStats, diagnose_stream_session,
+    };
+    use docked::system::display::{DisplayMode, DisplayOutput};
+
+    let config = AppConfig {
+        hosts: vec![HostConfig::new("h1", "Gaming PC", "192.0.2.10")],
+        ..AppConfig::default()
+    };
+    let mut state = AppState::new(config);
+    state.apply_moonlight_event(MoonlightEvent::HostStatusChanged {
+        host_id: "h1".to_owned(),
+        online: true,
+    });
+    state.apply_moonlight_event(MoonlightEvent::AppsLoaded {
+        host_id: "h1".to_owned(),
+        apps: Ok(vec!["Hades".to_owned()]),
+    });
+    // Simulate a 4K 30 Hz TV output (60 FPS stream target -> critical mismatch!).
+    state.apply_system_event(SystemEvent::DisplayLoaded {
+        outputs: ToolResult::Available(vec![DisplayOutput {
+            name: "HDMI-A-1".to_owned(),
+            description: "Living Room TV".to_owned(),
+            enabled: true,
+            modes: vec![DisplayMode {
+                width: 3840,
+                height: 2160,
+                refresh_hz: "30.000000".to_owned(),
+                current: true,
+            }],
+        }]),
+        brightness: None,
+    });
+
+    // 1. Unified Stream Health section inside Streaming settings collapses dependent toggles cleanly.
+    let rows = state.streaming_rows();
+    let pre_idx = rows
+        .iter()
+        .position(|&r| r == docked::state::navigation::StreamingSettingRow::StreamHealthPreChecks)
+        .expect("StreamHealthPreChecks must appear in Streaming settings");
+    assert!(
+        rows.contains(&docked::state::navigation::StreamingSettingRow::StreamHealthPreWarnings)
+    );
+    assert!(rows.contains(&docked::state::navigation::StreamingSettingRow::StreamHealthPostAlerts));
+
+    state.open_settings_category(
+        SettingsCategory::Streaming,
+        SettingsPane::Content { index: pre_idx },
+    );
+    let _ = state.drain_commands();
+    state.handle_action(NavAction::Confirm);
+    assert!(!state.config.stream_health.pre_stream_checks);
+    assert!(
+        !state
+            .streaming_rows()
+            .contains(&docked::state::navigation::StreamingSettingRow::StreamHealthPreWarnings)
+    );
+
+    // Re-enable Pre-Stream Checks so pre-launch critical warning prompt triggers.
+    state.handle_action(NavAction::Confirm);
+    assert!(state.config.stream_health.pre_stream_checks);
+    let _ = state.drain_commands();
+
+    // 2. Activating a Moonlight app with 60 FPS on 30 Hz immediately opens the warning modal.
+    state.return_to_library();
+    state.handle_action(NavAction::Confirm); // Moonlight
+    state.handle_action(NavAction::Confirm); // Gaming PC
+    state.activate_tile(0); // Hades
+    assert!(state.stream_warning_modal.is_some());
+    assert_eq!(
+        state.stream_warning_modal.as_ref().unwrap().focused_button,
+        2
+    );
+    assert_eq!(state.drain_commands(), Vec::<AppCommand>::new());
+
+    // Confirming Match FPS & Launch updates config.stream.fps, saves, syncs, and launches Moonlight.
+    state.handle_action(NavAction::Confirm);
+    assert!(state.stream_warning_modal.is_none());
+    assert_eq!(state.config.stream.fps, FrameRate::MatchDisplay);
+    let cmds = state.drain_commands();
+    assert!(cmds.contains(&AppCommand::SaveConfig));
+    assert!(cmds.contains(&AppCommand::SyncMoonlightConf));
+    assert!(cmds.contains(&AppCommand::LaunchStream {
+        host_id: "h1".to_owned(),
+        app_name: "Hades".to_owned(),
+    }));
+
+    // 3. Post-stream telemetry report triggers issue alert toast and populates Last Stream Report.
+    let post = diagnose_stream_session(
+        "Gaming PC".to_owned(),
+        "Hades".to_owned(),
+        60,
+        Some(60.0),
+        VideoCodec::Hevc,
+        Some(MoonlightSessionStats {
+            incoming_fps: Some(60.0),
+            decoding_fps: Some(60.0),
+            rendering_fps: Some(54.0),
+            network_drops_pct: Some(0.0),
+            ..MoonlightSessionStats::default()
+        }),
+        MoonlightLogWarnings {
+            presentation_wait_timeouts: 6,
+            ..MoonlightLogWarnings::default()
+        },
+        None,
+    );
+    state.apply_moonlight_event(MoonlightEvent::PostStreamReportReady(post));
+    assert!(state.system_ui.last_stream_report.is_some());
+    assert!(
+        state
+            .status_banner
+            .as_deref()
+            .is_some_and(|s| s.contains("Stream Health"))
+    );
+}

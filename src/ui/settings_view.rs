@@ -6,14 +6,15 @@ use eframe::egui::{self, Align, CornerRadius, Margin, RichText, Sense, Stroke};
 
 use crate::config::{BindableAction, ControllerButton, MAX_BITRATE_KBPS, MIN_BITRATE_KBPS};
 use crate::input::ButtonGlyphs;
+use crate::moonlight::health::HealthSeverity;
 use crate::state::navigation::{
     FocusRegion, HostDetailItem, SettingsCategory, SettingsPane, SettingsSubPage,
     StreamingSettingRow,
 };
 use crate::state::{AppState, ConfirmAction, HostReachability, PendingConfirm};
 use crate::ui::controls::{
-    EmptyIcon, RowCtx, RowTone, action_row, empty_state_card, section_header, slider_row,
-    status_row, stepper_row, toggle_row,
+    EmptyIcon, RowCtx, RowTone, action_row, empty_state_card, focusable_info_card, section_header,
+    slider_row, status_row, stepper_row, toggle_row,
 };
 use crate::ui::{SettingsScrollKey, UiStringCache, glyphs, sidebar, system_sidebar, theme};
 
@@ -442,6 +443,12 @@ fn draw_content_pane(
                             SettingsSubPage::AudioTroubleshooting => {
                                 system_sidebar::show_audio_troubleshooting(ui, state, row_ctx)
                             }
+                            SettingsSubPage::StreamHealthCheck => {
+                                show_stream_health_check_subpage(ui, state, row_ctx)
+                            }
+                            SettingsSubPage::LastStreamReport => {
+                                show_last_stream_report_subpage(ui, state, row_ctx)
+                            }
                             SettingsSubPage::AddonDetail { addon_index } => {
                                 sidebar::show_addon_detail(ui, state, addon_index, row_ctx)
                             }
@@ -510,6 +517,8 @@ fn sub_page_heading(state: &AppState) -> Option<Cow<'_, str>> {
         SettingsSubPage::DeviceNetworkInfo => Some(Cow::Borrowed("Device IP & MAC Address")),
         SettingsSubPage::ResourceMonitor => Some(Cow::Borrowed("Resource Monitor")),
         SettingsSubPage::AudioTroubleshooting => Some(Cow::Borrowed("Audio Troubleshooting")),
+        SettingsSubPage::StreamHealthCheck => Some(Cow::Borrowed("Stream Health Check")),
+        SettingsSubPage::LastStreamReport => Some(Cow::Borrowed("Last Stream Report")),
         SettingsSubPage::AddonDetail { addon_index } => Some(Cow::Borrowed(
             state
                 .installed_addons
@@ -644,6 +653,7 @@ fn show_streaming_pane(ui: &mut egui::Ui, state: &AppState, ctx: RowCtx) -> Opti
             StreamingSettingRow::Resolution => section_header(ui, "VIDEO"),
             StreamingSettingRow::AudioConfig => section_header(ui, "AUDIO"),
             StreamingSettingRow::QuitAppAfter => section_header(ui, "INPUT & SESSION"),
+            StreamingSettingRow::StreamHealthPreChecks => section_header(ui, "STREAM HEALTH"),
             StreamingSettingRow::MoonlightBinary => section_header(ui, "ADVANCED"),
             _ => {}
         }
@@ -919,6 +929,86 @@ fn show_streaming_pane(ui: &mut egui::Ui, state: &AppState, ctx: RowCtx) -> Opti
                 "Prevent display sleep while a Moonlight stream is active",
                 stream.keep_awake,
             ),
+            StreamingSettingRow::StreamHealthPreChecks => toggle_row(
+                ui,
+                ctx,
+                idx,
+                "Pre-Stream Flight Checks",
+                "Check display Hz vs. stream FPS, cached hardware decode, and compositor before launch",
+                state.config.stream_health.pre_stream_checks,
+            ),
+            StreamingSettingRow::StreamHealthPreWarnings => toggle_row(
+                ui,
+                ctx,
+                idx,
+                "  ↳ Pre-Stream Warning Prompts",
+                "Prompt before launching on critical mismatch (offers Match FPS & Launch or Launch Anyway)",
+                state.config.stream_health.pre_stream_warning_prompts,
+            ),
+            StreamingSettingRow::StreamHealthPostAnalysis => toggle_row(
+                ui,
+                ctx,
+                idx,
+                "Post-Stream Telemetry Analysis",
+                "Capture Moonlight logs via direct tmpfs fd (zero stream wakeups) and analyze after exit",
+                state.config.stream_health.post_stream_analysis,
+            ),
+            StreamingSettingRow::StreamHealthPostAlerts => toggle_row(
+                ui,
+                ctx,
+                idx,
+                "  ↳ Post-Stream Issue Alerts",
+                "Show a brief toast after exiting a stream if severe drops or pacing issues were detected",
+                state.config.stream_health.post_stream_alerts,
+            ),
+            StreamingSettingRow::StreamHealthRunCheck => {
+                let badge = if state.system_ui.stream_health_running {
+                    Some(("RUNNING", theme::ACCENT_FOCUS))
+                } else {
+                    state.system_ui.last_flight_check.as_ref().map(|rep| {
+                        let sev = rep.overall_severity();
+                        (sev.badge_label(), health_severity_color(sev))
+                    })
+                };
+                status_row(
+                    ui,
+                    ctx,
+                    idx,
+                    "Run Stream Health Check",
+                    "Check display Hz, hardware decode, compositor health & short LAN jitter probe",
+                    badge,
+                    RowTone::Normal,
+                )
+            }
+            StreamingSettingRow::StreamHealthViewLastReport => {
+                let (sub, badge): (Cow<'_, str>, Option<(&str, egui::Color32)>) =
+                    if let Some(rep) = state.system_ui.last_stream_report.as_ref() {
+                        (
+                            Cow::Owned(format!(
+                                "Last session: {} on {} ({} FPS)",
+                                rep.app_name, rep.host_name, rep.target_fps
+                            )),
+                            Some((
+                                rep.overall.badge_label(),
+                                health_severity_color(rep.overall),
+                            )),
+                        )
+                    } else {
+                        (
+                            Cow::Borrowed("No stream session captured yet"),
+                            Some(("EMPTY", theme::ACCENT_MUTED)),
+                        )
+                    };
+                status_row(
+                    ui,
+                    ctx,
+                    idx,
+                    "View Last Stream Report",
+                    &sub,
+                    badge,
+                    RowTone::Normal,
+                )
+            }
             StreamingSettingRow::MoonlightBinary => action_row(
                 ui,
                 ctx,
@@ -1145,6 +1235,301 @@ fn show_host_detail(
             clicked = Some(idx);
         }
         ui.add_space(8.0);
+    }
+
+    clicked
+}
+
+const fn health_severity_color(severity: HealthSeverity) -> egui::Color32 {
+    match severity {
+        HealthSeverity::Healthy => theme::ACCENT_SUCCESS,
+        HealthSeverity::Info => theme::ACCENT_FOCUS,
+        HealthSeverity::Warning => theme::ACCENT_WARNING,
+        HealthSeverity::Critical => theme::ACCENT_DANGER,
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "renders Layer 1 summary card, diagnostic check cards, optional Match FPS button, and rerun button"
+)]
+fn show_stream_health_check_subpage(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    ctx: RowCtx,
+) -> Option<usize> {
+    let mut clicked = None;
+    let mut idx = 0;
+
+    section_header(ui, "PRE-STREAM FLIGHT CHECK (LAYER 1)");
+    if let Some(report) = state.system_ui.last_flight_check.as_ref() {
+        let (crit, warn, ok) = report.summary_counts();
+        let status_summary = if state.system_ui.stream_health_running {
+            "Re-running checks & LAN jitter probe...".to_owned()
+        } else {
+            format!("{ok} OK • {warn} warning(s) • {crit} critical")
+        };
+        let hz_label = report
+            .display_hz
+            .map_or_else(|| "Unknown".to_owned(), |hz| format!("{hz:.3} Hz"));
+        let fps_label = format!("{} FPS", report.target_fps);
+        if focusable_info_card(
+            ui,
+            ctx,
+            idx,
+            "Flight Check Summary",
+            &[
+                ("Overall", report.overall_severity().badge_label()),
+                ("Status", status_summary.as_str()),
+                ("Client Display", hz_label.as_str()),
+                ("Moonlight Target", fps_label.as_str()),
+                ("Codec", report.codec.label()),
+            ],
+        ) {
+            clicked = Some(idx);
+        }
+        ui.add_space(10.0);
+        idx += 1;
+
+        section_header(ui, "CHECK DETAILS");
+        for finding in &report.findings {
+            let sub = finding.suggestion.as_deref().map_or_else(
+                || finding.summary.clone(),
+                |sug| format!("{} — Fix: {sug}", finding.summary),
+            );
+            let badge = (
+                finding.severity.badge_label(),
+                health_severity_color(finding.severity),
+            );
+            if status_row(
+                ui,
+                ctx,
+                idx,
+                &finding.category,
+                &sub,
+                Some(badge),
+                RowTone::Normal,
+            ) {
+                clicked = Some(idx);
+            }
+            ui.add_space(8.0);
+            idx += 1;
+        }
+    } else {
+        let msg = if state.system_ui.stream_health_running {
+            "Checking display Hz, VA-API decode, compositor outputs & LAN jitter..."
+        } else {
+            "Press Run Health Check below to inspect your streaming pipeline."
+        };
+        if focusable_info_card(ui, ctx, idx, "Stream Health Check", &[("Status", msg)]) {
+            clicked = Some(idx);
+        }
+        ui.add_space(10.0);
+        idx += 1;
+    }
+
+    section_header(ui, "ACTIONS");
+    if let Some(fps) = state
+        .system_ui
+        .last_flight_check
+        .as_ref()
+        .and_then(|r| r.suggested_match_fps)
+    {
+        if action_row(
+            ui,
+            ctx,
+            idx,
+            "Set Stream FPS to Match Display",
+            &format!(
+                "Updates Moonlight Frame Rate to {} and re-checks pacing",
+                fps.label()
+            ),
+            RowTone::Normal,
+        ) {
+            clicked = Some(idx);
+        }
+        ui.add_space(8.0);
+        idx += 1;
+    }
+
+    let rerun_sub = if state.system_ui.stream_health_running {
+        "Check in progress — probing display, VA-API & LAN jitter..."
+    } else {
+        "Re-run display Hz, VA-API decode, compositor & ~25-sample LAN jitter checks"
+    };
+    if action_row(
+        ui,
+        ctx,
+        idx,
+        "Run Health Check Again",
+        rerun_sub,
+        RowTone::Normal,
+    ) {
+        clicked = Some(idx);
+    }
+
+    clicked
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "renders Layer 2 session summary, parsed Moonlight metrics, diagnosis cards, and action button in one pass"
+)]
+fn show_last_stream_report_subpage(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    ctx: RowCtx,
+) -> Option<usize> {
+    let mut clicked = None;
+    let mut idx = 0;
+
+    section_header(ui, "POST-STREAM TELEMETRY ANALYSIS (LAYER 2)");
+    if let Some(report) = state.system_ui.last_stream_report.as_ref() {
+        let hz_label = report
+            .display_hz
+            .map_or_else(|| "Unknown".to_owned(), |hz| format!("{hz:.3} Hz"));
+        let fps_label = format!("{} FPS", report.target_fps);
+        let report_path = report.report_path.as_deref().unwrap_or("Not saved to disk");
+        if focusable_info_card(
+            ui,
+            ctx,
+            idx,
+            &format!("{} — {}", report.app_name, report.host_name),
+            &[
+                ("Overall", report.overall.badge_label()),
+                ("Target FPS", fps_label.as_str()),
+                ("Client Display", hz_label.as_str()),
+                ("Codec", report.codec.label()),
+                ("Saved Report", report_path),
+            ],
+        ) {
+            clicked = Some(idx);
+        }
+        ui.add_space(10.0);
+        idx += 1;
+
+        if let Some(s) = report.stats.as_ref() {
+            let fps_line = format!(
+                "In {} / Dec {} / Ren {} FPS",
+                s.incoming_fps
+                    .map_or_else(|| "--".to_owned(), |v| format!("{v:.1}")),
+                s.decoding_fps
+                    .map_or_else(|| "--".to_owned(), |v| format!("{v:.1}")),
+                s.rendering_fps
+                    .map_or_else(|| "--".to_owned(), |v| format!("{v:.1}")),
+            );
+            let net_line = format!(
+                "{} (±{} ms) • Net drops {} • Jitter drops {}",
+                s.avg_net_latency_ms
+                    .map_or_else(|| "--".to_owned(), |v| format!("{v:.1} ms")),
+                s.net_variance_ms
+                    .map_or_else(|| "--".to_owned(), |v| format!("{v:.1}")),
+                s.network_drops_pct
+                    .map_or_else(|| "--".to_owned(), |v| format!("{v:.2}%")),
+                s.jitter_drops_pct
+                    .map_or_else(|| "--".to_owned(), |v| format!("{v:.2}%")),
+            );
+            let timing_line = format!(
+                "Decode {} • Queue {} • Render {}",
+                s.avg_decode_ms
+                    .map_or_else(|| "--".to_owned(), |v| format!("{v:.2} ms")),
+                s.avg_frame_queue_ms
+                    .map_or_else(|| "--".to_owned(), |v| format!("{v:.2} ms")),
+                s.avg_render_ms
+                    .map_or_else(|| "--".to_owned(), |v| format!("{v:.2} ms")),
+            );
+            let host_line = match (
+                s.host_latency_min_ms,
+                s.host_latency_max_ms,
+                s.host_latency_avg_ms,
+            ) {
+                (Some(min), Some(max), Some(avg)) => {
+                    format!("{min:.1} / {max:.1} / {avg:.1} ms (min/max/avg)")
+                }
+                _ => "Unavailable".to_owned(),
+            };
+            let warn_line = format!(
+                "Present timeouts: {} • Unrecoverable: {} • SW decode: {}",
+                report.warnings.presentation_wait_timeouts,
+                report.warnings.unrecoverable_frames,
+                if report.warnings.software_decoder_detected {
+                    "Yes"
+                } else {
+                    "No"
+                },
+            );
+            if focusable_info_card(
+                ui,
+                ctx,
+                idx,
+                "Moonlight Session Metrics",
+                &[
+                    ("Frame Rates", fps_line.as_str()),
+                    ("Network", net_line.as_str()),
+                    ("Client Pipeline", timing_line.as_str()),
+                    ("Host Processing", host_line.as_str()),
+                    ("Session Warnings", warn_line.as_str()),
+                ],
+            ) {
+                clicked = Some(idx);
+            }
+            ui.add_space(10.0);
+            idx += 1;
+        }
+
+        section_header(ui, "DIAGNOSIS & SUGGESTED FIXES");
+        for finding in &report.findings {
+            let sub = finding.suggestion.as_deref().map_or_else(
+                || finding.summary.clone(),
+                |sug| format!("{} — Fix: {sug}", finding.summary),
+            );
+            let badge = (
+                finding.severity.badge_label(),
+                health_severity_color(finding.severity),
+            );
+            if status_row(
+                ui,
+                ctx,
+                idx,
+                &finding.category,
+                &sub,
+                Some(badge),
+                RowTone::Normal,
+            ) {
+                clicked = Some(idx);
+            }
+            ui.add_space(8.0);
+            idx += 1;
+        }
+    } else {
+        let hint = if state.config.stream_health.post_stream_analysis {
+            "Launch and exit a Moonlight stream to capture and analyze session telemetry automatically."
+        } else {
+            "Post-Stream Telemetry Analysis is currently OFF — turn it ON under Stream Health to capture future sessions."
+        };
+        if focusable_info_card(
+            ui,
+            ctx,
+            idx,
+            "No Stream Session Captured Yet",
+            &[("Status", hint)],
+        ) {
+            clicked = Some(idx);
+        }
+        ui.add_space(10.0);
+        idx += 1;
+    }
+
+    section_header(ui, "ACTIONS");
+    if action_row(
+        ui,
+        ctx,
+        idx,
+        "Run Stream Health Check",
+        "Run Layer 1 pre-stream flight check (display Hz, hardware decode & LAN jitter)",
+        RowTone::Normal,
+    ) {
+        clicked = Some(idx);
     }
 
     clicked

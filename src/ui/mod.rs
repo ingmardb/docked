@@ -51,6 +51,7 @@ pub mod perf_overlay;
 pub mod settings_view;
 pub mod sidebar;
 pub(crate) mod status_icons;
+pub mod stream_warning_modal;
 pub mod system_sidebar;
 pub mod theme;
 pub mod toast;
@@ -427,17 +428,41 @@ impl LauncherApp {
                     {
                         let settings = host.effective_stream_settings(&self.state.config.stream);
                         let display_mode = self.state.active_display_mode();
+                        let display_hz = self.state.active_display_refresh_hz();
                         let lightbar_mode = self.state.config.controller.lightbar_mode;
+                        let capture_post_stream =
+                            self.state.config.stream_health.post_stream_analysis;
                         self.moonlight.launch_stream(
                             host,
                             app_name,
                             settings,
                             display_mode,
+                            display_hz,
                             lightbar_mode,
+                            capture_post_stream,
                         );
                     } else {
                         self.clear_stale_progress_banner();
                     }
+                }
+                AppCommand::RunStreamHealthCheck {
+                    host_id,
+                    pending_launch,
+                } => {
+                    let host = host_id.as_deref().and_then(|id| self.find_host(id));
+                    let settings = host.as_ref().map_or(self.state.config.stream, |h| {
+                        h.effective_stream_settings(&self.state.config.stream)
+                    });
+                    let host_target = host.map(|h| (h.name, h.address));
+                    let display_mode = self.state.active_display_mode();
+                    let display_hz = self.state.active_display_refresh_hz();
+                    self.moonlight.run_stream_health_check(
+                        display_hz,
+                        settings,
+                        display_mode,
+                        host_target,
+                        pending_launch,
+                    );
                 }
                 AppCommand::QuitHostApp { host_id } => {
                     if let Some(host) = self.find_host(&host_id) {
@@ -1179,6 +1204,7 @@ impl eframe::App for LauncherApp {
         pairing_modal::show(ui, &mut self.state);
         dropdown_modal::show(ui, &mut self.state, &mut self.ui_cache);
         confirm_modal::show(ui, &mut self.state);
+        stream_warning_modal::show(ui, &mut self.state);
         update_modal::show(ui, &mut self.state, &mut self.ui_cache);
         controller_tester::show(ui, &mut self.state, &mut self.ui_cache);
         osk_widget::show(ui, &mut self.state, &mut self.ui_cache);

@@ -3,14 +3,15 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, OnceCell, oneshot};
 use tokio::task::JoinSet;
 
 use crate::config::{AppConfig, AppLanguage, ControllerLightbarMode, HostConfig, StreamSettings};
 use crate::moonlight::discovery::{self, DiscoveredHost};
+use crate::moonlight::health::{self, PostStreamReport, PreStreamFlightReport, VaapiCapabilities};
 use crate::moonlight::wol::{
     DEFAULT_PROBE_TIMEOUT, MacAddress, discover_host_mac, discover_host_mac_arp_only,
     fetch_serverinfo, probe_host_serverinfo, send_magic_packet,
@@ -51,8 +52,17 @@ pub const fn idle_host_poll_interval(performance_mode: bool) -> Duration {
     }
 }
 
-/// Events emitted asynchronously from [`MoonlightService`] back to the UI thread.
+/// Pending Moonlight launch target held while an optional Layer 1 pre-stream check completes.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingStreamLaunch {
+    /// Target host ID.
+    pub host_id: String,
+    /// Target Moonlight application title.
+    pub app_name: String,
+}
+
+/// Events emitted asynchronously from [`MoonlightService`] back to the UI thread.
+#[derive(Debug, Clone, PartialEq)]
 pub enum MoonlightEvent {
     /// Resolved path of the Moonlight CLI binary computed off the UI thread.
     BinaryResolved(String),
@@ -149,6 +159,17 @@ pub enum MoonlightEvent {
     HostDiscovered(DiscoveredHost),
     /// Local `mDNS` host discovery active state changed (`true` = scanning, `false` = stopped).
     DiscoveryStateChanged(bool),
+    /// Layer 1 cached Linux VA-API hardware decode capabilities probed once per session.
+    VaapiCapabilitiesLoaded(VaapiCapabilities),
+    /// Layer 1 Pre-Stream Flight Check completed (manual on-demand check).
+    PreStreamCheckFinished {
+        /// Completed flight check report.
+        report: PreStreamFlightReport,
+        /// Optional pending launch if triggered from a pre-launch flow.
+        pending_launch: Option<PendingStreamLaunch>,
+    },
+    /// Layer 2 Post-Stream Moonlight Telemetry Analysis completed after a stream exited.
+    PostStreamReportReady(PostStreamReport),
 }
 
 /// Shared suspension coordinator that pauses gamepad polling, background network/system pollers,
@@ -328,6 +349,7 @@ pub struct MoonlightService {
     performance_mode: Arc<AtomicBool>,
     pair_cancel: Option<oneshot::Sender<()>>,
     discovery_cancel: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    vaapi_caps: Arc<OnceCell<VaapiCapabilities>>,
 }
 
 impl MoonlightService {
@@ -370,6 +392,7 @@ impl MoonlightService {
             performance_mode: Arc::clone(&performance_mode),
             pair_cancel: None,
             discovery_cancel: Arc::clone(&discovery_cancel),
+            vaapi_caps: Arc::new(OnceCell::new()),
         };
 
         // Resolve the Moonlight binary path off the UI thread so startup never blocks on PATH I/O.
@@ -392,6 +415,27 @@ impl MoonlightService {
                 MoonlightEvent::BinaryResolved(resolved),
             );
         });
+
+        // Probe VA-API hardware decode capabilities once per session off the UI thread when
+        // Layer 1 pre-stream flight checks are enabled (zero cost when disabled).
+        if config.stream_health.pre_stream_checks {
+            let vaapi_store = Arc::clone(&service.vaapi_caps);
+            let vaapi_tx = tx.clone();
+            let vaapi_ctx = egui_ctx.clone();
+            let vaapi_suspension = Arc::clone(&suspension);
+            runtime.spawn(async move {
+                let caps = vaapi_store
+                    .get_or_init(health::probe_vaapi_capabilities)
+                    .await
+                    .clone();
+                send_event(
+                    &vaapi_tx,
+                    &vaapi_ctx,
+                    &vaapi_suspension,
+                    MoonlightEvent::VaapiCapabilitiesLoaded(caps),
+                );
+            });
+        }
 
         runtime.spawn(run_host_poller(
             runtime.clone(),
@@ -744,15 +788,78 @@ impl MoonlightService {
         });
     }
 
+    /// Runs the Layer 1 Pre-Stream Flight Check off the UI thread using session-cached VA-API
+    /// hardware decode capabilities.
+    ///
+    /// - When `pending_launch` is `Some(...)`: runs fast local checks only (never slow network
+    ///   probes) before launching a stream.
+    /// - When `pending_launch` is `None`: runs the full on-demand check including the optional
+    ///   short LAN jitter & Wi-Fi power-save probe to `host_target`.
+    pub fn run_stream_health_check(
+        &self,
+        display_hz: Option<f32>,
+        settings: StreamSettings,
+        display_mode: Option<(u32, u32, u32)>,
+        host_target: Option<(String, String)>,
+        pending_launch: Option<PendingStreamLaunch>,
+    ) {
+        if self.suspension.is_active() {
+            return;
+        }
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let suspension = Arc::clone(&self.suspension);
+        let vaapi_cache = Arc::clone(&self.vaapi_caps);
+        let (_, _, target_fps) = settings.resolve_video_mode(display_mode);
+        let include_lan_probe = pending_launch.is_none();
+
+        self.runtime.spawn(async move {
+            let caps = vaapi_cache
+                .get_or_init(health::probe_vaapi_capabilities)
+                .await;
+            let report = health::run_pre_stream_flight_check(
+                display_hz,
+                target_fps,
+                settings.video_codec,
+                settings.video_decoder,
+                Some(caps),
+                include_lan_probe,
+                host_target,
+            )
+            .await;
+
+            send_event(
+                &tx,
+                &ctx,
+                &suspension,
+                MoonlightEvent::PreStreamCheckFinished {
+                    report,
+                    pending_launch,
+                },
+            );
+        });
+    }
+
     /// Launches `moonlight stream` while suspending launcher gamepad input, background pollers,
     /// and UI repaints.
+    ///
+    /// When `capture_post_stream` is `true`, Moonlight's stdout/stderr are redirected directly via
+    /// OS file descriptors to a single overwritten `tmpfs` log file (zero wakeups during streaming)
+    /// and parsed strictly *after* Moonlight exits. When `false`, Moonlight's stdio is left
+    /// completely untouched and no post-exit parsing occurs.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "launch passes host, app, stream config, display Hz, lightbar mode, and telemetry toggle explicitly"
+    )]
     pub fn launch_stream(
         &self,
         host: HostConfig,
         app_name: String,
         settings: StreamSettings,
         display_mode: Option<(u32, u32, u32)>,
+        display_hz: Option<f32>,
         lightbar_mode: ControllerLightbarMode,
+        capture_post_stream: bool,
     ) {
         if self.suspension.is_active() {
             return;
@@ -763,6 +870,7 @@ impl MoonlightService {
         let suspension = Arc::clone(&self.suspension);
         let binary = self.current_binary();
         let guard = self.suspension.acquire(ctx.clone());
+        let (_, _, target_fps) = settings.resolve_video_mode(display_mode);
 
         self.runtime.spawn(async move {
             let suspension_guard = guard;
@@ -772,6 +880,9 @@ impl MoonlightService {
                 .wait_for_gamepad_released(Duration::from_millis(200))
                 .await;
 
+            let capture_path = capture_post_stream.then(health::resolve_moonlight_capture_log_path);
+            let stream_started_at = SystemTime::now();
+
             let error = stream_app(
                 &binary,
                 &host.address,
@@ -779,6 +890,7 @@ impl MoonlightService {
                 &settings,
                 display_mode,
                 lightbar_mode,
+                capture_path.as_deref(),
             )
             .await
             .err()
@@ -803,6 +915,7 @@ impl MoonlightService {
                 );
             }
 
+            let app_for_report = app_name.clone();
             send_event(
                 &tx,
                 &ctx,
@@ -813,6 +926,26 @@ impl MoonlightService {
                     error,
                 },
             );
+
+            // Layer 2: parse captured Moonlight log strictly after Moonlight exits.
+            if let Some(log_path) = capture_path {
+                let report = health::analyze_post_stream_log(
+                    log_path,
+                    stream_started_at,
+                    host.name,
+                    app_for_report,
+                    target_fps,
+                    display_hz,
+                    settings.video_codec,
+                )
+                .await;
+                send_event(
+                    &tx,
+                    &ctx,
+                    &suspension,
+                    MoonlightEvent::PostStreamReportReady(report),
+                );
+            }
         });
     }
 

@@ -17,11 +17,16 @@ use crate::moonlight::AppsLoadError;
 use crate::moonlight::discovery::{
     DiscoveredHost, ReconcileOutcome, reconcile_discovered_host, upsert_discovered_host,
 };
-use crate::moonlight::service::MoonlightEvent;
+use crate::moonlight::health::{
+    PostStreamReport, PreStreamFlightReport, VaapiCapabilities, evaluate_hardware_decode,
+    evaluate_refresh_rate_match,
+};
+use crate::moonlight::service::{MoonlightEvent, PendingStreamLaunch};
 use crate::moonlight::wol::MacAddress;
 use crate::state::navigation::{
     AddonDetailItem, AddonsPage, FocusRegion, GridMoveResult, HostDetailItem, LibraryView,
-    SettingsCategory, SettingsPane, SettingsSubPage, TopBarButton, move_grid_focus,
+    SettingsCategory, SettingsPane, SettingsSubPage, StreamingSettingRow, TopBarButton,
+    move_grid_focus,
 };
 use crate::state::osk::{InputVisibility, OskKey, OskOutcome, OskState, OskTarget};
 use crate::system::ToolResult;
@@ -357,6 +362,14 @@ pub enum AppCommand {
         host_id: String,
         /// Application title.
         app_name: String,
+    },
+    /// Run the Layer 1 Pre-Stream Flight Check asynchronously (quick pre-launch check when
+    /// `pending_launch` is `Some`, or full on-demand check with LAN jitter probe when `None`).
+    RunStreamHealthCheck {
+        /// Optional target host ID to probe or launch against.
+        host_id: Option<String>,
+        /// Optional pending Moonlight launch awaiting pre-flight check completion.
+        pending_launch: Option<PendingStreamLaunch>,
     },
     /// Run `moonlight quit` to end the currently running remote app/session on `host_id`.
     QuitHostApp {
@@ -723,6 +736,51 @@ pub enum PendingConfirm {
     },
 }
 
+/// Pre-launch warning modal displayed when Layer 1 detects a critical stream mismatch
+/// (such as 60 FPS on a 30 Hz display or missing VA-API hardware decode for the selected codec).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamWarningModalState {
+    /// Target host ID.
+    pub host_id: String,
+    /// Target Moonlight app name.
+    pub app_name: String,
+    /// Layer 1 flight check report containing the critical findings.
+    pub report: PreStreamFlightReport,
+    /// Zero-based focused button index:
+    /// - With FPS fix: `0 = Cancel`, `1 = Launch Anyway`, `2 = Match FPS & Launch`.
+    /// - Without FPS fix: `0 = Cancel`, `1 = Launch Anyway`.
+    pub focused_button: usize,
+}
+
+impl StreamWarningModalState {
+    /// Creates a new pre-stream warning modal, defaulting focus to `Match FPS & Launch` when a
+    /// safe 1-click FPS fix is available, or `Cancel` otherwise.
+    #[must_use]
+    pub const fn new(host_id: String, app_name: String, report: PreStreamFlightReport) -> Self {
+        let focused_button = if report.suggested_match_fps.is_some() {
+            2
+        } else {
+            0
+        };
+        Self {
+            host_id,
+            app_name,
+            report,
+            focused_button,
+        }
+    }
+
+    /// Number of action buttons shown in this warning modal (`2` or `3`).
+    #[must_use]
+    pub const fn button_count(&self) -> usize {
+        if self.report.suggested_match_fps.is_some() {
+            3
+        } else {
+            2
+        }
+    }
+}
+
 /// Active hotkey capture state when adding or remapping a binding in Settings -> Hotkeys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RemapCapture {
@@ -816,6 +874,14 @@ pub struct SystemUiState {
     pub pending_controller_mac: Option<String>,
     /// Live HDMI-CEC adapter/backend status label shown in `Settings -> Controllers & Bluetooth`.
     pub hdmi_cec_status: Option<String>,
+    /// Cached VA-API hardware decode capabilities probed once per app session on Linux.
+    pub vaapi_caps: Option<VaapiCapabilities>,
+    /// Whether an on-demand Layer 1 Stream Health Check is currently running.
+    pub stream_health_running: bool,
+    /// Most recent Layer 1 Pre-Stream Flight Check report, if any.
+    pub last_flight_check: Option<PreStreamFlightReport>,
+    /// Most recent Layer 2 Post-Stream Moonlight Telemetry Analysis report, if any.
+    pub last_stream_report: Option<PostStreamReport>,
 }
 
 impl Default for SystemUiState {
@@ -851,6 +917,10 @@ impl Default for SystemUiState {
             controllers_hw: Vec::new(),
             pending_controller_mac: None,
             hdmi_cec_status: None,
+            vaapi_caps: None,
+            stream_health_running: false,
+            last_flight_check: None,
+            last_stream_report: None,
         }
     }
 }
@@ -927,6 +997,8 @@ pub struct AppState {
     pub controller_tester: Option<ControllerTesterState>,
     /// Self-update prompt modal, if open.
     pub update_modal: Option<UpdateModalState>,
+    /// Layer 1 pre-stream critical mismatch warning modal, if open.
+    pub stream_warning_modal: Option<StreamWarningModalState>,
     /// Controller-navigable dropdown picker modal (Display Output / Resolution / Refresh Rate).
     pub dropdown_modal: Option<DropdownModalState>,
     /// Controller targeted by an open [`DropdownKind::GamepadActions`] modal.
@@ -1021,6 +1093,7 @@ impl AppState {
             pairing_modal: None,
             controller_tester: None,
             update_modal: None,
+            stream_warning_modal: None,
             dropdown_modal: None,
             topbar_gamepad_target: None,
             available_update: None,
@@ -1564,6 +1637,47 @@ impl AppState {
             MoonlightEvent::HostDiscovered(discovered) => {
                 self.apply_discovered_host(discovered);
             }
+            MoonlightEvent::VaapiCapabilitiesLoaded(caps) => {
+                self.system_ui.vaapi_caps = Some(caps);
+            }
+            MoonlightEvent::PreStreamCheckFinished {
+                report,
+                pending_launch,
+            } => {
+                self.system_ui.stream_health_running = false;
+                self.system_ui.last_flight_check = Some(report.clone());
+                if let Some(pending) = pending_launch {
+                    if self.config.stream_health.warnings_enabled() && report.has_critical() {
+                        self.status_banner = None;
+                        self.stream_warning_modal = Some(StreamWarningModalState::new(
+                            pending.host_id,
+                            pending.app_name,
+                            report,
+                        ));
+                    } else {
+                        self.dispatch_moonlight_launch(pending.host_id, pending.app_name);
+                    }
+                } else {
+                    let (crit, warn, ok) = report.summary_counts();
+                    self.status_banner = Some(format!(
+                        "Stream Health Check: {ok} OK • {warn} warning(s) • {crit} critical"
+                    ));
+                    self.clamp_settings_and_addons_focus();
+                }
+            }
+            MoonlightEvent::PostStreamReportReady(report) => {
+                let alert = self
+                    .config
+                    .stream_health
+                    .alerts_enabled()
+                    .then(|| report.alert_toast_message())
+                    .flatten();
+                self.system_ui.last_stream_report = Some(report);
+                if let Some(msg) = alert {
+                    self.status_banner = Some(msg);
+                }
+                self.clamp_settings_and_addons_focus();
+            }
         }
     }
 
@@ -1845,6 +1959,10 @@ impl AppState {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "flat priority dispatch over active overlay modals (tester, update, OSK, stream warning, dropdown, confirm, remap, pairing)"
+    )]
     fn handle_overlay_modal_action(&mut self, action: NavAction) -> bool {
         if let Some(tester) = self.controller_tester.as_mut() {
             match action {
@@ -1883,6 +2001,26 @@ impl AppState {
                     self.osk = None;
                 }
                 OskOutcome::Cancelled => self.cancel_osk(),
+            }
+            return true;
+        }
+
+        if let Some(modal) = self.stream_warning_modal.as_mut() {
+            let count = modal.button_count();
+            match action {
+                NavAction::Left => {
+                    modal.focused_button = modal.focused_button.saturating_sub(1);
+                }
+                NavAction::Right => {
+                    modal.focused_button = (modal.focused_button + 1).min(count.saturating_sub(1));
+                }
+                NavAction::Back => self.dismiss_stream_warning_modal(),
+                NavAction::Confirm => match modal.focused_button {
+                    0 => self.dismiss_stream_warning_modal(),
+                    1 => self.stream_warning_launch_anyway(),
+                    _ => self.stream_warning_match_fps_and_launch(),
+                },
+                _ => {}
             }
             return true;
         }
@@ -1960,6 +2098,7 @@ impl AppState {
             && self.pairing_modal.is_none()
             && self.controller_tester.is_none()
             && self.update_modal.is_none()
+            && self.stream_warning_modal.is_none()
             && self.dropdown_modal.is_none()
             && self.pending_confirm.is_none()
             && self.remap_capture.is_none()
@@ -2590,6 +2729,93 @@ impl AppState {
         }
     }
 
+    /// Closes the pre-stream warning modal without launching Moonlight.
+    pub fn dismiss_stream_warning_modal(&mut self) {
+        self.stream_warning_modal = None;
+    }
+
+    /// Bypasses the pre-stream warning modal and launches Moonlight immediately.
+    pub fn stream_warning_launch_anyway(&mut self) {
+        if let Some(modal) = self.stream_warning_modal.take() {
+            self.dispatch_moonlight_launch(modal.host_id, modal.app_name);
+        }
+    }
+
+    /// Applies the suggested FPS match (`FrameRate::MatchDisplay`), persists config, syncs
+    /// `Moonlight.conf`, and launches Moonlight immediately.
+    pub fn stream_warning_match_fps_and_launch(&mut self) {
+        if let Some(modal) = self.stream_warning_modal.take() {
+            if let Some(fps) = modal.report.suggested_match_fps {
+                self.config.stream.fps = fps;
+                self.pending_commands.push(AppCommand::SaveConfig);
+                self.pending_commands.push(AppCommand::SyncMoonlightConf);
+            }
+            self.dispatch_moonlight_launch(modal.host_id, modal.app_name);
+        }
+    }
+
+    /// Runs the instant in-memory Layer 1 pre-launch check (client display Hz vs. target FPS
+    /// plus session-cached VA-API hardware decode) with zero network probes and zero launch lag.
+    #[must_use]
+    pub fn evaluate_quick_pre_stream_check(&self, host_id: &str) -> PreStreamFlightReport {
+        let settings = self
+            .config
+            .hosts
+            .iter()
+            .find(|h| h.id == host_id)
+            .map_or(self.config.stream, |h| {
+                h.effective_stream_settings(&self.config.stream)
+            });
+        let display_mode = self.active_display_mode();
+        let display_hz = self.active_display_refresh_hz();
+        let (_, _, target_fps) = settings.resolve_video_mode(display_mode);
+
+        let mut findings = Vec::with_capacity(2);
+        let suggested_match_fps = if let Some(hz) = display_hz {
+            let (finding, fix) = evaluate_refresh_rate_match(hz, target_fps);
+            findings.push(finding);
+            fix
+        } else {
+            None
+        };
+
+        if let Some(caps) = self.system_ui.vaapi_caps.as_ref() {
+            findings.push(evaluate_hardware_decode(
+                Some(caps),
+                settings.video_codec,
+                settings.video_decoder,
+            ));
+        }
+
+        PreStreamFlightReport {
+            target_fps,
+            display_hz,
+            codec: settings.video_codec,
+            findings,
+            suggested_match_fps,
+            lan_probe: None,
+        }
+    }
+
+    fn dispatch_moonlight_launch(&mut self, host_id: String, app_name: String) {
+        let already_running = self
+            .host_sessions
+            .get(&host_id)
+            .is_some_and(ActiveHostSession::is_active);
+        let verb = if already_running {
+            "Resuming"
+        } else {
+            "Launching"
+        };
+        let entry = self.host_sessions.entry(host_id.clone()).or_default();
+        entry.is_busy = true;
+        entry.last_launched_app = Some(app_name.clone());
+        self.status_banner = Some(format!("{verb} {app_name} via Moonlight..."));
+        self.rebuild_tiles();
+        self.pending_commands
+            .push(AppCommand::LaunchStream { host_id, app_name });
+    }
+
     /// Activates the tile at `index`.
     pub fn activate_tile(&mut self, index: usize) {
         let Some(tile) = self.tiles.get(index).cloned() else {
@@ -2606,18 +2832,19 @@ impl AppState {
                 self.open_moonlight_host_apps(host_id);
             }
             TileAction::LaunchMoonlightApp { host_id, app_name } => {
-                let verb = if tile.status == TileStatus::Running {
-                    "Resuming"
-                } else {
-                    "Launching"
-                };
-                let entry = self.host_sessions.entry(host_id.clone()).or_default();
-                entry.is_busy = true;
-                entry.last_launched_app = Some(app_name.clone());
-                self.status_banner = Some(format!("{verb} {app_name} via Moonlight..."));
-                self.rebuild_tiles();
-                self.pending_commands
-                    .push(AppCommand::LaunchStream { host_id, app_name });
+                if self.config.stream_health.pre_stream_checks {
+                    let report = self.evaluate_quick_pre_stream_check(&host_id);
+                    if self.config.stream_health.warnings_enabled() && report.has_critical() {
+                        self.system_ui.last_flight_check = Some(report.clone());
+                        self.stream_warning_modal =
+                            Some(StreamWarningModalState::new(host_id, app_name, report));
+                        return;
+                    }
+                    if !report.findings.is_empty() {
+                        self.system_ui.last_flight_check = Some(report);
+                    }
+                }
+                self.dispatch_moonlight_launch(host_id, app_name);
             }
             TileAction::QuitMoonlightApp {
                 host_id,
@@ -3298,6 +3525,30 @@ impl AppState {
                 self.focus = FocusRegion::Settings {
                     category: SettingsCategory::DisplayAndAudio,
                     pane: SettingsPane::Content { index: diag_idx },
+                };
+            }
+            SettingsSubPage::StreamHealthCheck => {
+                self.settings_sub_page = SettingsSubPage::None;
+                let back_idx = self
+                    .streaming_rows()
+                    .iter()
+                    .position(|&r| r == StreamingSettingRow::StreamHealthRunCheck)
+                    .unwrap_or(0);
+                self.focus = FocusRegion::Settings {
+                    category: SettingsCategory::Streaming,
+                    pane: SettingsPane::Content { index: back_idx },
+                };
+            }
+            SettingsSubPage::LastStreamReport => {
+                self.settings_sub_page = SettingsSubPage::None;
+                let back_idx = self
+                    .streaming_rows()
+                    .iter()
+                    .position(|&r| r == StreamingSettingRow::StreamHealthViewLastReport)
+                    .unwrap_or(0);
+                self.focus = FocusRegion::Settings {
+                    category: SettingsCategory::Streaming,
+                    pane: SettingsPane::Content { index: back_idx },
                 };
             }
             SettingsSubPage::None => match pane {

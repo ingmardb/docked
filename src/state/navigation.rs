@@ -224,6 +224,10 @@ pub enum SettingsSubPage {
     ResourceMonitor,
     /// Read-only audio diagnostics & safe PipeWire/WirePlumber recovery under `Display & Audio`.
     AudioTroubleshooting,
+    /// On-demand Layer 1 Stream Health Check report (Display Hz, VA-API, compositor, LAN jitter).
+    StreamHealthCheck,
+    /// Layer 2 Post-Stream Moonlight Telemetry Analysis report for the last stream session.
+    LastStreamReport,
     /// Detail actions (Launch, Update, Uninstall) for an installed addon under `Settings -> Addons`.
     AddonDetail {
         /// Zero-based index into `AppState::installed_addons`.
@@ -292,6 +296,18 @@ pub enum StreamingSettingRow {
     BackgroundGamepad,
     /// Keep display awake while streaming.
     KeepAwake,
+    /// Stream Health: toggle Layer 1 pre-stream flight checks.
+    StreamHealthPreChecks,
+    /// Stream Health: toggle pre-launch critical warning prompts (dependent on Pre-Stream Checks).
+    StreamHealthPreWarnings,
+    /// Stream Health: toggle Layer 2 post-stream fd log capture & analysis.
+    StreamHealthPostAnalysis,
+    /// Stream Health: toggle post-stream issue toast alerts (dependent on Post-Stream Analysis).
+    StreamHealthPostAlerts,
+    /// Stream Health: run full Layer 1 check on demand (including short LAN jitter probe).
+    StreamHealthRunCheck,
+    /// Stream Health: open scrollable report for the most recent Layer 2 session analysis.
+    StreamHealthViewLastReport,
     /// Moonlight executable path via OSK.
     MoonlightBinary,
     /// Reset all Moonlight settings to defaults (inline confirm).

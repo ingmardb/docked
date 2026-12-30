@@ -3040,6 +3040,59 @@ pub struct DisplayConfig {
     pub mode: Option<String>,
 }
 
+/// Unified Stream Health configuration (`[stream_health]` in `config.toml`) controlling
+/// Layer 1 pre-stream flight checks and Layer 2 post-stream Moonlight telemetry analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "models the 4 independent user-facing Stream Health toggles under [stream_health]"
+)]
+pub struct StreamHealthConfig {
+    /// Enables quick pre-launch mismatch checks (client Hz vs. stream FPS, cached hardware
+    /// decode capability, and compositor display-link checks). Never runs during streaming and
+    /// never runs network probes automatically during launch.
+    #[serde(default = "default_true")]
+    pub pre_stream_checks: bool,
+    /// Shows a warning prompt before launching when a critical mismatch is detected
+    /// (dependent on `pre_stream_checks`).
+    #[serde(default = "default_true")]
+    pub pre_stream_warning_prompts: bool,
+    /// Captures Moonlight stdout/stderr via a direct OS file descriptor to a single overwritten
+    /// `tmpfs` log file (zero wakeups during streaming) and analyzes stats after exit.
+    #[serde(default = "default_true")]
+    pub post_stream_analysis: bool,
+    /// Shows a brief non-intrusive toast after exiting a stream if severe frame drops or pacing
+    /// issues were detected (dependent on `post_stream_analysis`).
+    #[serde(default = "default_true")]
+    pub post_stream_alerts: bool,
+}
+
+impl Default for StreamHealthConfig {
+    fn default() -> Self {
+        Self {
+            pre_stream_checks: true,
+            pre_stream_warning_prompts: true,
+            post_stream_analysis: true,
+            post_stream_alerts: true,
+        }
+    }
+}
+
+impl StreamHealthConfig {
+    /// Returns whether pre-launch warning modals are effectively enabled.
+    #[must_use]
+    pub const fn warnings_enabled(self) -> bool {
+        self.pre_stream_checks && self.pre_stream_warning_prompts
+    }
+
+    /// Returns whether post-stream issue toasts are effectively enabled.
+    #[must_use]
+    pub const fn alerts_enabled(self) -> bool {
+        self.post_stream_analysis && self.post_stream_alerts
+    }
+}
+
 /// User-configurable launcher settings.
 ///
 /// # Examples
@@ -3093,6 +3146,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub display: DisplayConfig,
 
+    /// Pre-stream flight checks and post-stream Moonlight telemetry analysis (`[stream_health]`).
+    #[serde(default)]
+    pub stream_health: StreamHealthConfig,
+
     /// Configured Moonlight/Sunshine streaming hosts.
     pub hosts: Vec<HostConfig>,
 }
@@ -3116,6 +3173,7 @@ impl Default for AppConfig {
             bluetooth: BluetoothConfig::default(),
             locale: LocaleConfig::default(),
             display: DisplayConfig::default(),
+            stream_health: StreamHealthConfig::default(),
             hosts: Vec::new(),
         }
     }
@@ -3993,5 +4051,32 @@ address = "192.0.2.30"
             loaded.controller.lightbar_mode,
             ControllerLightbarMode::GameControlled
         );
+    }
+
+    #[test]
+    fn stream_health_config_defaults_and_round_trips_under_section() {
+        let def = StreamHealthConfig::default();
+        assert!(def.pre_stream_checks);
+        assert!(def.pre_stream_warning_prompts);
+        assert!(def.post_stream_analysis);
+        assert!(def.post_stream_alerts);
+        assert!(def.warnings_enabled());
+        assert!(def.alerts_enabled());
+
+        let partial = AppConfig::load_from_str(
+            "[stream_health]\npre_stream_checks = false\npost_stream_alerts = false\n",
+        )
+        .unwrap();
+        assert!(!partial.stream_health.pre_stream_checks);
+        assert!(partial.stream_health.pre_stream_warning_prompts);
+        assert!(!partial.stream_health.warnings_enabled());
+        assert!(partial.stream_health.post_stream_analysis);
+        assert!(!partial.stream_health.post_stream_alerts);
+        assert!(!partial.stream_health.alerts_enabled());
+
+        let serialized = toml::to_string(&partial).unwrap();
+        assert!(serialized.contains("[stream_health]"));
+        let reloaded = AppConfig::load_from_str(&serialized).unwrap();
+        assert_eq!(reloaded.stream_health, partial.stream_health);
     }
 }

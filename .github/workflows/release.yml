@@ -76,6 +76,11 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
@@ -86,8 +91,14 @@ jobs:
         working-directory: release-assets
         run: sha256sum *.tar.gz > SHA256SUMS.txt
 
+      - name: Extract annotated tag release notes
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          git tag -l --format='%(contents)' "${tag}" > release_body.md || true
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          body_path: release_body.md
           generate_release_notes: true
           files: release-assets/*

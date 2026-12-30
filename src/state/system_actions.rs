@@ -15,7 +15,7 @@ use crate::state::navigation::{
 use crate::state::osk::OskTarget;
 use crate::state::{
     AppCommand, AppState, ConfirmAction, DisplayModeRow, DropdownKind, DropdownModalState,
-    DropdownOption, PendingConfirm, RemapCapture, UpdateModalState,
+    DropdownOption, HostReachability, PendingConfirm, RemapCapture, UpdateModalState,
 };
 use crate::system::ToolResult;
 use crate::system::display::DisplayOutput;
@@ -621,6 +621,23 @@ impl AppState {
         }
     }
 
+    /// Returns the exact floating-point refresh rate in Hz of the active Wayland display, if known.
+    #[must_use]
+    pub fn active_display_refresh_hz(&self) -> Option<f32> {
+        let ToolResult::Available(outputs) = &self.system_ui.display_outputs else {
+            return None;
+        };
+        for out in outputs.iter().filter(|o| o.enabled) {
+            if let Some(mode) = out.modes.iter().find(|m| m.current) {
+                let hz = mode.refresh_hz_f32();
+                if hz > 0.0 {
+                    return Some(hz);
+                }
+            }
+        }
+        None
+    }
+
     /// Returns the currently active Wayland display `(width, height, refresh_hz)` if known.
     #[must_use]
     pub fn active_display_mode(&self) -> Option<(u32, u32, u32)> {
@@ -711,6 +728,18 @@ impl AppState {
             StreamingSettingRow::TouchscreenTrackpad,
             StreamingSettingRow::BackgroundGamepad,
             StreamingSettingRow::KeepAwake,
+            StreamingSettingRow::StreamHealthPreChecks,
+        ]);
+        if self.config.stream_health.pre_stream_checks {
+            rows.push(StreamingSettingRow::StreamHealthPreWarnings);
+        }
+        rows.push(StreamingSettingRow::StreamHealthPostAnalysis);
+        if self.config.stream_health.post_stream_analysis {
+            rows.push(StreamingSettingRow::StreamHealthPostAlerts);
+        }
+        rows.extend([
+            StreamingSettingRow::StreamHealthRunCheck,
+            StreamingSettingRow::StreamHealthViewLastReport,
             StreamingSettingRow::MoonlightBinary,
             StreamingSettingRow::ResetDefaults,
         ]);
@@ -1116,6 +1145,38 @@ impl AppState {
             })
     }
 
+    /// Number of focusable report cards shown above action buttons inside
+    /// `SettingsSubPage::StreamHealthCheck`.
+    #[must_use]
+    pub fn stream_health_check_card_count(&self) -> usize {
+        self.system_ui
+            .last_flight_check
+            .as_ref()
+            .map_or(1, |rep| 1 + rep.findings.len())
+    }
+
+    /// Number of focusable action buttons below report cards inside
+    /// `SettingsSubPage::StreamHealthCheck` (`1` normally, `2` when 1-click FPS match applies).
+    #[must_use]
+    pub fn stream_health_check_action_count(&self) -> usize {
+        let has_fps_fix = self
+            .system_ui
+            .last_flight_check
+            .as_ref()
+            .is_some_and(|rep| rep.suggested_match_fps.is_some());
+        1 + usize::from(has_fps_fix)
+    }
+
+    /// Number of focusable report cards shown above the bottom action inside
+    /// `SettingsSubPage::LastStreamReport`.
+    #[must_use]
+    pub fn last_stream_report_card_count(&self) -> usize {
+        self.system_ui.last_stream_report.as_ref().map_or(1, |rep| {
+            // Summary/log card + optional metrics card + 1 card per finding.
+            1 + usize::from(rep.stats.is_some()) + rep.findings.len()
+        })
+    }
+
     /// Row index of `Run Audio Diagnostics` inside `Settings -> Display & Audio`.
     #[must_use]
     pub fn audio_diagnostics_row_index(&self) -> usize {
@@ -1144,6 +1205,10 @@ impl AppState {
             SettingsSubPage::DeviceNetworkInfo => self.device_network_info_card_count() + 1,
             SettingsSubPage::ResourceMonitor => self.resource_monitor_card_count() + 1,
             SettingsSubPage::AudioTroubleshooting => self.audio_troubleshooting_card_count() + 3,
+            SettingsSubPage::StreamHealthCheck => {
+                self.stream_health_check_card_count() + self.stream_health_check_action_count()
+            }
+            SettingsSubPage::LastStreamReport => self.last_stream_report_card_count() + 1,
             SettingsSubPage::AddonDetail { .. } => {
                 crate::state::navigation::AddonDetailItem::ALL.len()
             }
@@ -1240,6 +1305,10 @@ impl AppState {
         bt_rows + hw_rows + 8 // TestController + ButtonPrompts + HdmiCec + AutoHideCursor + TrackpadClick + LightbarMode + SwapConfirmBack + Hotkeys
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "flat dispatch over active SettingsSubPage and SettingsCategory content rows"
+    )]
     pub(super) fn activate_settings_content(&mut self, category: SettingsCategory, index: usize) {
         match self.settings_sub_page {
             SettingsSubPage::AddHost => {
@@ -1299,6 +1368,36 @@ impl AppState {
                     }
                 } else if index == cards + 2 && !self.system_ui.audio_recovery_busy {
                     self.open_confirm_modal(ConfirmAction::ResetWirePlumberState);
+                }
+            }
+            SettingsSubPage::StreamHealthCheck => {
+                let cards = self.stream_health_check_card_count();
+                let suggested_fps = self
+                    .system_ui
+                    .last_flight_check
+                    .as_ref()
+                    .and_then(|rep| rep.suggested_match_fps);
+                if let Some(fps) = suggested_fps
+                    && index == cards
+                {
+                    self.config.stream.fps = fps;
+                    self.status_banner = Some(format!(
+                        "Stream FPS set to {} — re-checking...",
+                        fps.label()
+                    ));
+                    self.pending_commands.push(AppCommand::SaveConfig);
+                    self.pending_commands.push(AppCommand::SyncMoonlightConf);
+                    self.trigger_manual_stream_health_check();
+                } else {
+                    let rerun_idx = cards + usize::from(suggested_fps.is_some());
+                    if index == rerun_idx && !self.system_ui.stream_health_running {
+                        self.trigger_manual_stream_health_check();
+                    }
+                }
+            }
+            SettingsSubPage::LastStreamReport => {
+                if index == self.last_stream_report_card_count() {
+                    self.open_stream_health_check_page();
                 }
             }
             SettingsSubPage::AddonDetail { .. } => {
@@ -1519,6 +1618,45 @@ impl AppState {
             StreamingSettingRow::KeepAwake => {
                 self.config.stream.keep_awake = !self.config.stream.keep_awake;
             }
+            StreamingSettingRow::StreamHealthPreChecks => {
+                changed_stream = false;
+                self.config.stream_health.pre_stream_checks =
+                    !self.config.stream_health.pre_stream_checks;
+                self.pending_commands.push(AppCommand::SaveConfig);
+                self.clamp_settings_and_addons_focus();
+            }
+            StreamingSettingRow::StreamHealthPreWarnings => {
+                changed_stream = false;
+                self.config.stream_health.pre_stream_warning_prompts =
+                    !self.config.stream_health.pre_stream_warning_prompts;
+                self.pending_commands.push(AppCommand::SaveConfig);
+            }
+            StreamingSettingRow::StreamHealthPostAnalysis => {
+                changed_stream = false;
+                self.config.stream_health.post_stream_analysis =
+                    !self.config.stream_health.post_stream_analysis;
+                self.pending_commands.push(AppCommand::SaveConfig);
+                self.clamp_settings_and_addons_focus();
+            }
+            StreamingSettingRow::StreamHealthPostAlerts => {
+                changed_stream = false;
+                self.config.stream_health.post_stream_alerts =
+                    !self.config.stream_health.post_stream_alerts;
+                self.pending_commands.push(AppCommand::SaveConfig);
+            }
+            StreamingSettingRow::StreamHealthRunCheck => {
+                changed_stream = false;
+                self.open_stream_health_check_page();
+            }
+            StreamingSettingRow::StreamHealthViewLastReport => {
+                changed_stream = false;
+                self.pending_confirm = None;
+                self.settings_sub_page = SettingsSubPage::LastStreamReport;
+                self.focus = FocusRegion::Settings {
+                    category: SettingsCategory::Streaming,
+                    pane: SettingsPane::Content { index: 0 },
+                };
+            }
             StreamingSettingRow::MoonlightBinary => {
                 changed_stream = false;
                 self.open_osk(OskTarget::MoonlightBinary);
@@ -1559,6 +1697,8 @@ impl AppState {
             StreamingSettingRow::AddHost
                 | StreamingSettingRow::Host(_)
                 | StreamingSettingRow::CustomResolution
+                | StreamingSettingRow::StreamHealthRunCheck
+                | StreamingSettingRow::StreamHealthViewLastReport
                 | StreamingSettingRow::MoonlightBinary
                 | StreamingSettingRow::ResetDefaults
         ) {
@@ -1566,6 +1706,36 @@ impl AppState {
         }
         self.activate_streaming_row(index, forward);
         true
+    }
+
+    /// Opens `Settings -> Streaming -> Stream Health Check` and triggers an on-demand Layer 1 check.
+    pub fn open_stream_health_check_page(&mut self) {
+        self.pending_confirm = None;
+        self.settings_sub_page = SettingsSubPage::StreamHealthCheck;
+        self.focus = FocusRegion::Settings {
+            category: SettingsCategory::Streaming,
+            pane: SettingsPane::Content { index: 0 },
+        };
+        if !self.system_ui.stream_health_running {
+            self.trigger_manual_stream_health_check();
+        }
+    }
+
+    fn trigger_manual_stream_health_check(&mut self) {
+        let preferred_host_id = self
+            .config
+            .hosts
+            .iter()
+            .find(|h| self.host_status.get(&h.id).copied() == Some(HostReachability::Online))
+            .or_else(|| self.config.hosts.first())
+            .map(|h| h.id.clone());
+        self.system_ui.stream_health_running = true;
+        self.status_banner = Some("Running Stream Health Check...".to_owned());
+        self.pending_commands
+            .push(AppCommand::RunStreamHealthCheck {
+                host_id: preferred_host_id,
+                pending_launch: None,
+            });
     }
 
     fn activate_display_audio_row(&mut self, index: usize, forward: bool) {
